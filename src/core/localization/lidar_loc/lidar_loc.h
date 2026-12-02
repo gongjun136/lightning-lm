@@ -102,11 +102,15 @@ class LidarLoc {
         int relocalization_map_consistency_max_points_ = 50000;  ///< 精配后地图一致性检查的采样点数上限。
         int relocalization_precheck_max_points_ = 50000;  ///< 候选预检查的采样点数上限。
         int relocalization_validation_workers_ = 2;  ///< 候选验证使用的并行工作线程数。
-        int relocalization_max_refinement_candidates_ = 0;  ///< 一次重定位精配候选数上限；0 表示不裁剪。
+        int relocalization_max_refinement_candidates_ = 3;  ///< 一次重定位精配候选数硬上限。
+        double relocalization_refinement_time_budget_ms_ = 3000.0;  ///< 候选之间检查的精配软时间预算；单次求解仍受迭代上限约束。
+        bool relocalization_reject_ambiguous_ = true;  ///< 不接受同时通过验证的多个空间解。
+        double relocalization_candidate_separation_m_ = 2.0;  ///< 精配前后空间去重的平移界限。
+        double relocalization_candidate_separation_deg_ = 10.0;  ///< 精配前后空间去重的转角界限。
         int relocalization_confirmation_count_ = 2;  ///< 接受候选所需的连续确认次数。
         double relocalization_confirmation_max_translation_ = 1.0;  ///< 连续确认之间允许的最大平移差（m）。
         double relocalization_confirmation_max_rotation_deg_ = 5.0;  ///< 连续确认之间允许的最大旋转差（deg）。
-        double relocalization_confirmation_max_interval_ = 1.0;  ///< 保留的确认间隔配置（s），当前仅读取并校验，不作为候选接受门控。
+        double relocalization_confirmation_max_interval_ = 8.0;  ///< 待确认候选从创建扫描起的有效期（s），中间等待不续期。
         std::string relocalization_refinement_backend_ = "ndt";  ///< 候选精配后端名称。
         PointToPlaneRegistration::Options relocalization_plane_icp_options_;  ///< 点面 ICP 候选精配参数。
         std::string relocalization_debug_dir_;  ///< 候选验证的调试产物输出目录。
@@ -179,6 +183,11 @@ class LidarLoc {
      * @return 时间戳早于队尾时返回 false，否则缓存并返回 true；不检查 pose_is_ok_。
      */
     bool ProcessLO(const NavState& state);
+    /// 前端初始化或丢弃帧没有输出 NavState 时，也必须撤销旧确认的健康连续性。
+    void ObserveLioHealth(bool healthy) {
+        lio_confirmation_healthy_.store(healthy);
+        if (!healthy) lio_health_generation_.fetch_add(1);
+    }
 
     /**
      * @brief 对定位点云做基础检查，运行初始化或跟踪并记录本帧耗时。
@@ -373,6 +382,10 @@ class LidarLoc {
      * @see @ref loc_read_confirmation "全局候选的连续确认"
      */
     bool TryGlobalRelocalization(const CloudPtr& input);
+    /// 仅新扫描的新检索支持可增加确认；推进候选和不健康区间不计数。
+    bool ConfirmRelocalization(const SE3& refined_pose, bool fresh_retrieval);
+    /// 在匹配线程消费健康/外部重置、过期请求，不跨线程修改候选集合。
+    void RefreshRelocalizationConfirmation();
     /**
      * @brief 从当前帧统计和阈值构造失败取证记录，尚不保存点云。
      * @param input 当前非空点云，用于计算采样步长。
@@ -563,8 +576,20 @@ class LidarLoc {
         double score = 0.0;  ///< 待确认候选的检索分值。
         double ndt_confidence = 0.0;  ///< 待确认候选精配分数；平面 ICP 后端使用 1/(1+RMSE)。
         double timestamp = 0.0;  ///< 当前候选对应的传感器时间戳（s）。
+        double created_timestamp = 0.0;  ///< 本次同簇确认窗口起点，不因等待而顺延。
+        std::uint64_t health_generation = 0;  ///< 创建时的前端健康代际。
         int confirmation_count = 0;  ///< 当前候选已通过的连续确认次数。
     } pending_relocalization_;  ///< 当前等待跨帧确认的重定位候选。
+    struct CachedRelocalizationHypothesis {
+        SE3 T_map_odom;
+        double timestamp = 0.0;
+        std::uint64_t health_generation = 0;
+    };
+    std::vector<CachedRelocalizationHypothesis> relocalization_hypotheses_;
+    std::atomic<std::uint64_t> lio_health_generation_{0};  ///< 任一次真实不健康更新都使旧支持失效。
+    std::atomic<bool> lio_confirmation_healthy_{true};
+    std::atomic<bool> confirmation_reset_requested_{false};
+    double last_relocalization_attempt_timestamp_ = -std::numeric_limits<double>::infinity();
     bool relocalization_event_active_ = false;  ///< 是否已发出本轮重定位开始事件。
     double map_height_ = 0;  ///< 初始化位姿高度（m）；对应高度约束分支当前停用。
     int relocalization_debug_index_ = 0;  ///< 重定位调试产物的编号。

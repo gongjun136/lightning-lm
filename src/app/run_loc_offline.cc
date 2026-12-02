@@ -634,12 +634,15 @@ int main(int argc, char** argv) {
             if (status == LaserMapping::RunStatus::kNoData) break;
             ++consumed_frames;
             write_frame_stats();
+            if (status != LaserMapping::RunStatus::kOutput) lidar_loc->ObserveLioHealth(lio.IsTrackingHealthy());
             if (status == LaserMapping::RunStatus::kOutput) {
                 ++output_frames;
                 // LIO 输出分支：先提供有效前端里程计，再执行当前点云的地图匹配。
                 const NavState lo_state = lio.GetState();
                 if (lo_state.pose_is_ok_) {
-                    lidar_loc->ProcessLO(lo_state);
+                    auto localization_lo_state = lo_state;
+                    localization_lo_state.lidar_odom_reliable_ = lo_state.lidar_odom_reliable_ && lio.IsTrackingHealthy();
+                    lidar_loc->ProcessLO(localization_lo_state);
                     pgo.ProcessLidarOdom(lo_state);
                 }
 

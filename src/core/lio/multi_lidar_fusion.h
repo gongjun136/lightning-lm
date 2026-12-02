@@ -40,6 +40,7 @@ struct AdaptiveLidarLoadConfig {
     int recover_consecutive_frames = 20;  ///< 恢复一个级别所需的连续健康帧数。
     std::vector<int> point_strides{1, 2, 3};  ///< 各降载级别的点采样步长。
     std::vector<int> lio_point_budgets;  ///< 体素过滤后的空间点数上限；空配置关闭此上限但传统步长仍可生效，有配置时仅定位和跟踪均健康才启用。
+    int recovery_lio_point_budget = 0;  ///< 初始化/恢复的前端空间点数上限，0 保持旧的不限点行为；保留全部来源及未限点的地图匹配输入。
     int tracking_lidar_count = 0;  ///< 0 表示按原有自适应策略决定雷达数量。
     bool rotate_secondary_lidars = false;  ///< 是否轮换参与跟踪的辅助雷达。
     bool predictive = false;  ///< 是否结合预测处理耗时提前调整预算。

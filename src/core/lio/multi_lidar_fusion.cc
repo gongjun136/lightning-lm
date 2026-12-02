@@ -143,6 +143,12 @@ bool ValidateConfig(const MultiLidarConfig& config, std::string* error) {
             SetError(error, "tracking_lidar_count must be zero or within the tracking lidar limits");
             return false;
         }
+        if (adaptive.recovery_lio_point_budget < 0 ||
+            (adaptive.recovery_lio_point_budget > 0 &&
+             (adaptive.recovery_lio_point_budget < 100 || adaptive.lio_point_budgets.empty()))) {
+            SetError(error, "recovery_lio_point_budget must be zero or at least 100 with lio_point_budgets configured");
+            return false;
+        }
         if (!adaptive.lio_point_budgets.empty()) {
             if (adaptive.lio_point_budgets.size() != adaptive.point_strides.size()) {
                 SetError(error, "lio_point_budgets must have one cap per point_strides entry");
@@ -228,6 +234,7 @@ bool LoadMultiLidarConfig(const YAML::Node& root, MultiLidarConfig& config, std:
             if (adaptive["recover_consecutive_frames"]) load.recover_consecutive_frames = adaptive["recover_consecutive_frames"].as<int>();
             if (adaptive["point_strides"]) load.point_strides = adaptive["point_strides"].as<std::vector<int>>();
             if (adaptive["lio_point_budgets"]) load.lio_point_budgets = adaptive["lio_point_budgets"].as<std::vector<int>>();
+            if (adaptive["recovery_lio_point_budget"]) load.recovery_lio_point_budget = adaptive["recovery_lio_point_budget"].as<int>();
             if (adaptive["tracking_lidar_count"]) load.tracking_lidar_count = adaptive["tracking_lidar_count"].as<int>();
             if (adaptive["rotate_secondary_lidars"]) load.rotate_secondary_lidars = adaptive["rotate_secondary_lidars"].as<bool>();
             if (adaptive["predictive"]) load.predictive = adaptive["predictive"].as<bool>();
@@ -503,7 +510,7 @@ void AdaptiveLidarLoadController::Observe(double processing_sec, double latency_
  * @param stats 当前帧的来源和点数统计。
  * @param latency_sec 当前处理滞后（s）。
  * @return 选择的来源、采样步长和点数预算。
- * @note 健康状态同时要求 localization_good_ 和 tracking_healthy_；预算模式不健康时恢复全部可用来源。
+ * @note 健康状态同时要求 localization_good_ 和 tracking_healthy_；预算模式不健康时恢复全部可用来源，前端匹配采用独立的恢复期点数上限。
  * 返回空 lidar_ids 表示来源门槛未满足；max_points 为 0 表示不限制点数，实际采样由后续点云处理完成。
  */
 AdaptiveLidarSelection AdaptiveLidarLoadController::Select(const MultiLidarFrameStats& stats,
@@ -525,12 +532,14 @@ AdaptiveLidarSelection AdaptiveLidarLoadController::Select(const MultiLidarFrame
     selection.degradation_step = degradation_step_;
     // [sensor-budget-cap]
     if (budget_mode) {
-        // Spatial caps replace acquisition-order striding. On degraded quality,
-        // restore the full source set and uncapped points on the very next frame.
+        // 空间采样代替按采集顺序抽点。质量下降时恢复全部来源，
+        // 但可独立限制前端匹配点数，避免未定位期间的积压阻断重定位确认。
         selection.point_stride = 1;
         if (healthy) {
             selection.max_points = load.lio_point_budgets[
                 std::min(degradation_step_, static_cast<int>(load.lio_point_budgets.size()) - 1)];
+        } else {
+            selection.max_points = load.recovery_lio_point_budget;
         }
     }
     // [sensor-budget-cap]

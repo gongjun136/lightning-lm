@@ -255,6 +255,14 @@ bool LidarLoc::Init(const std::string& config_path) {
         options_.relocalization_max_refinement_candidates_ =
             backend_relocalization["max_refinement_candidates"].as<int>();
     }
+    if (relocalization && relocalization["refinement_time_budget_ms"])
+        options_.relocalization_refinement_time_budget_ms_ = relocalization["refinement_time_budget_ms"].as<double>();
+    if (relocalization && relocalization["reject_ambiguous"])
+        options_.relocalization_reject_ambiguous_ = relocalization["reject_ambiguous"].as<bool>();
+    if (relocalization && relocalization["candidate_separation_m"])
+        options_.relocalization_candidate_separation_m_ = relocalization["candidate_separation_m"].as<double>();
+    if (relocalization && relocalization["candidate_separation_deg"])
+        options_.relocalization_candidate_separation_deg_ = relocalization["candidate_separation_deg"].as<double>();
     if (relocalization && relocalization["map_min_gravity_alignment_cos"]) {
         options_.relocalization_min_gravity_alignment_cos_ =
             relocalization["map_min_gravity_alignment_cos"].as<double>();
@@ -420,16 +428,31 @@ bool LidarLoc::Init(const std::string& config_path) {
         options_.relocalization_map_consistency_max_points_ <= 0 ||
         options_.relocalization_precheck_max_points_ <= 0 ||
         options_.relocalization_validation_workers_ <= 0 ||
-        options_.relocalization_max_refinement_candidates_ < 0 ||
-        options_.relocalization_confirmation_count_ <= 0 ||
+        options_.relocalization_max_refinement_candidates_ <= 0 ||
+        options_.relocalization_max_refinement_candidates_ > 8 ||
+        !std::isfinite(options_.relocalization_refinement_time_budget_ms_) ||
+        options_.relocalization_refinement_time_budget_ms_ <= 0.0 ||
+        !std::isfinite(options_.relocalization_candidate_separation_m_) ||
+        options_.relocalization_candidate_separation_m_ <= 0.0 ||
+        !std::isfinite(options_.relocalization_candidate_separation_deg_) ||
+        options_.relocalization_candidate_separation_deg_ <= 0.0 ||
+        options_.relocalization_confirmation_count_ < 2 ||
+        !std::isfinite(options_.relocalization_confirmation_max_translation_) ||
         options_.relocalization_confirmation_max_translation_ < 0.0 ||
+        !std::isfinite(options_.relocalization_confirmation_max_rotation_deg_) ||
         options_.relocalization_confirmation_max_rotation_deg_ < 0.0 ||
+        !std::isfinite(options_.relocalization_confirmation_max_interval_) ||
         options_.relocalization_confirmation_max_interval_ <= 0.0) {
         LOG(ERROR) << "event=LOC_CONFIG_INVALID 重定位地图一致性配置无效";
         return false;
     }
 
     LOG(INFO) << "event=LOC_MAP_CONSISTENCY_CONFIG 地图一致性检查配置"
+              << " fresh_retrieval_confirmation_required=1"
+              << " reject_ambiguous=" << options_.relocalization_reject_ambiguous_
+              << " max_refinement_candidates=" << options_.relocalization_max_refinement_candidates_
+              << " refinement_time_budget_ms=" << options_.relocalization_refinement_time_budget_ms_
+              << " confirmation_window_sec=" << options_.relocalization_confirmation_max_interval_
               << " map_consistency_enabled=" << options_.enable_relocalization_map_consistency_
               << " tracking_map_overlap_check_enabled=" << options_.tracking_map_overlap_check_enabled_
               << " relocalization_map_overlap_check_enabled=1"
@@ -718,6 +741,9 @@ bool LidarLoc::ProcessLO(const NavState& state) {
     }
 
     lo_pose_queue_.emplace_back(state);
+    const bool confirmation_healthy = state.pose_is_ok_ && state.lidar_odom_reliable_ &&
+                                      state.GetPose().matrix().allFinite();
+    ObserveLioHealth(confirmation_healthy);
 
     while (lo_pose_queue_.size() >= 50) {
         lo_pose_queue_.pop_front();
@@ -986,8 +1012,57 @@ bool LidarLoc::BuildRelocalizationMapCache() {
     return true;
 }
 
+void LidarLoc::RefreshRelocalizationConfirmation() {
+    const auto generation = lio_health_generation_.load();
+    const bool reset = confirmation_reset_requested_.exchange(false);
+    const bool unhealthy = !lio_confirmation_healthy_.load() ||
+        (pending_relocalization_.valid && pending_relocalization_.health_generation != generation);
+    const bool expired = pending_relocalization_.valid &&
+        current_timestamp_ - pending_relocalization_.created_timestamp > options_.relocalization_confirmation_max_interval_;
+    if (reset || unhealthy || expired) {
+        if (pending_relocalization_.valid) {
+            LOG(INFO) << "event=LOC_RELOCALIZATION_CONFIRMATION_RESET 重定位确认窗口已清除 reason="
+                      << (reset ? "external_reset" : unhealthy ? "lio_unhealthy" : "expired")
+                      << " age_sec=" << current_timestamp_ - pending_relocalization_.created_timestamp
+                      << " confirmations=" << pending_relocalization_.confirmation_count;
+        }
+        pending_relocalization_ = PendingRelocalization{};
+        relocalization_hypotheses_.clear();
+    }
+    if (reset) last_relocalization_attempt_timestamp_ = -std::numeric_limits<double>::infinity();
+    relocalization_hypotheses_.erase(std::remove_if(relocalization_hypotheses_.begin(), relocalization_hypotheses_.end(),
+        [&](const auto& h) {
+            return h.health_generation != generation ||
+                current_timestamp_ - h.timestamp > options_.relocalization_confirmation_max_interval_;
+        }), relocalization_hypotheses_.end());
+}
+
+bool LidarLoc::ConfirmRelocalization(const SE3& refined_pose, bool fresh_retrieval) {
+    RefreshRelocalizationConfirmation();
+    if (!fresh_retrieval || !lio_confirmation_healthy_.load() || !current_lo_pose_set_ ||
+        !std::isfinite(current_timestamp_) || !refined_pose.matrix().allFinite()) return false;
+    if (pending_relocalization_.valid && current_timestamp_ <= pending_relocalization_.timestamp) return false;
+    const SE3 T_map_odom = refined_pose * current_lo_pose_.inverse();
+    const SE3 delta = pending_relocalization_.valid ? pending_relocalization_.T_map_odom.inverse() * T_map_odom : SE3();
+    const bool consistent = pending_relocalization_.valid &&
+        delta.translation().norm() <= options_.relocalization_confirmation_max_translation_ &&
+        delta.so3().log().norm() * 180.0 / M_PI <= options_.relocalization_confirmation_max_rotation_deg_;
+    if (!consistent) {
+        pending_relocalization_ = PendingRelocalization{};
+        pending_relocalization_.created_timestamp = current_timestamp_;
+    }
+    pending_relocalization_.valid = true;
+    pending_relocalization_.T_map_odom = T_map_odom;
+    pending_relocalization_.pose = refined_pose;
+    pending_relocalization_.timestamp = current_timestamp_;
+    pending_relocalization_.health_generation = lio_health_generation_.load();
+    ++pending_relocalization_.confirmation_count;
+    return pending_relocalization_.confirmation_count >= options_.relocalization_confirmation_count_;
+}
+
 bool LidarLoc::TryGlobalRelocalization(const CloudPtr& input) {
     overlap_observer_.ResetContinuity();
+    RefreshRelocalizationConfirmation();
     // 阶段 1：取得待确认或新检索候选。
     if (!global_relocalizer_ || !global_relocalizer_->IsReady() ||
         !current_lo_pose_set_) {
@@ -1000,34 +1075,19 @@ bool LidarLoc::TryGlobalRelocalization(const CloudPtr& input) {
         return false;
     }
 
-    // 下一处理帧继续确认；在线丢帧可能使时间间隔超过配置值，接受仍由空间一致性门控。
-    const bool reuse_pending = pending_relocalization_.valid &&
-                               current_timestamp_ > pending_relocalization_.timestamp;
-    std::optional<RelocalizationResult> result;
-    if (reuse_pending) {
-        RelocalizationResult pending_result;
-        pending_result.attempted = true;
-        pending_result.candidate_found = true;
-        pending_result.accepted = true;
-        pending_result.timestamp = current_timestamp_;
-        pending_result.candidate_id = pending_relocalization_.candidate_id;
-        pending_result.score = pending_relocalization_.score;
-        pending_result.reason = "pending_confirmation";
-        RelocalizationCandidate candidate;
-        candidate.candidate_id = pending_relocalization_.candidate_id;
-        candidate.score = pending_relocalization_.score;
-        candidate.query_submap_size =
-            pending_relocalization_.query_submap_size;
-        candidate.T_world_imu =
-            pending_relocalization_.T_map_odom * current_lo_pose_;
-        pending_result.T_world_imu = candidate.T_world_imu;
-        pending_result.candidates.push_back(std::move(candidate));
-        result = std::move(pending_result);
-    } else {
-        result = global_relocalizer_->AddFrame(
-            input, current_lo_pose_, current_timestamp_);
-    }
+    // 推进旧解只能提供竞争假设，不能代替另一扫描上的新检索。
+    if (!std::isfinite(current_timestamp_) || current_timestamp_ <= last_relocalization_attempt_timestamp_ ||
+        !lio_confirmation_healthy_.load()) return false;
+    last_relocalization_attempt_timestamp_ = current_timestamp_;
+    const auto attempt_health_generation = lio_health_generation_.load();
+    const auto attempt_begin = std::chrono::steady_clock::now();
+    auto result = global_relocalizer_->AddFrame(input, current_lo_pose_, current_timestamp_);
     if (!result) return false;
+    if (!result->attempted || !std::isfinite(result->timestamp) ||
+        std::abs(result->timestamp - current_timestamp_) > 1e-6) {
+        last_match_stats_.relocalization_reason = "fresh_retrieval_unavailable";
+        return false;
+    }
 
     // 阶段 2：检查检索结果并建立统计。
     if (!relocalization_event_active_) {
@@ -1072,6 +1132,19 @@ bool LidarLoc::TryGlobalRelocalization(const CloudPtr& input) {
         return false;
     }
 
+    const std::size_t fresh_candidate_count = result->candidates.size();
+    for (const auto& cached : relocalization_hypotheses_) {
+        RelocalizationCandidate candidate;
+        // 来源刻意不复用检索 ID 和得分；所有预检重新使用当前扫描计算。
+        candidate.candidate_id = -1;
+        candidate.T_world_imu = cached.T_map_odom * current_lo_pose_;
+        result->candidates.push_back(candidate);
+    }
+    const auto same_cluster = [&](const SE3& a, const SE3& b) {
+        const SE3 delta = a.inverse() * b;
+        return delta.translation().norm() < options_.relocalization_candidate_separation_m_ &&
+            delta.so3().log().norm() * 180.0 / M_PI < options_.relocalization_candidate_separation_deg_;
+    };
     using EvidenceRecorder = diagnostics::MatchFailureRecorder;
     std::optional<EvidenceRecorder::Frame> best_failed_candidate;
     int best_failed_progress = -1;
@@ -1166,34 +1239,71 @@ bool LidarLoc::TryGlobalRelocalization(const CloudPtr& input) {
         refinement_indices.push_back(index);
     }
 
-    const int refinement_limit =
-        options_.relocalization_max_refinement_candidates_;
-    if (refinement_limit > 0) {
-        std::stable_sort(
-            refinement_indices.begin(), refinement_indices.end(),
-            [&](std::size_t lhs, std::size_t rhs) {
-                if (prechecks[lhs].overlap_ratio !=
-                    prechecks[rhs].overlap_ratio) {
-                    return prechecks[lhs].overlap_ratio >
-                           prechecks[rhs].overlap_ratio;
-                }
-                return result->candidates[lhs].score >
-                       result->candidates[rhs].score;
-            });
-        if (refinement_indices.size() >
-            static_cast<std::size_t>(refinement_limit)) {
-            LOG(INFO) << "GLOBAL_RELOCALIZATION["
-                      << relocalization_backend_name_
-                      << "] event=LOC_RELOCALIZATION_REFINEMENT_LIMIT 限制高开销精配准数量 map_precheck_passed="
-                      << refinement_indices.size()
-                      << ", limit=" << refinement_limit;
-            refinement_indices.resize(
-                static_cast<std::size_t>(refinement_limit));
-        }
+    const auto by_precheck = [&](std::size_t a, std::size_t b) {
+        if (prechecks[a].overlap_ratio != prechecks[b].overlap_ratio)
+            return prechecks[a].overlap_ratio > prechecks[b].overlap_ratio;
+        return result->candidates[a].score > result->candidates[b].score;
+    };
+    // 新检索代表优先：不能仅因推进解靠近粗候选，就把推进解伪装成新的几何支持。
+    std::stable_sort(refinement_indices.begin(), refinement_indices.end(), [&](auto a, auto b) {
+        if ((a < fresh_candidate_count) != (b < fresh_candidate_count)) return a < fresh_candidate_count;
+        return by_precheck(a, b);
+    });
+    std::vector<std::size_t> distinct_indices;
+    for (auto index : refinement_indices) {
+        if (std::none_of(distinct_indices.begin(), distinct_indices.end(), [&](auto kept) {
+                return same_cluster(result->candidates[index].T_world_imu, result->candidates[kept].T_world_imu);
+            })) distinct_indices.push_back(index);
     }
+    std::stable_sort(distinct_indices.begin(), distinct_indices.end(), by_precheck);
+    refinement_indices.clear();
+    const auto select_first = [&](const auto& predicate) {
+        for (auto index : distinct_indices) {
+            if (predicate(index) && std::find(refinement_indices.begin(), refinement_indices.end(), index) == refinement_indices.end()) {
+                refinement_indices.push_back(index);
+                return;
+            }
+        }
+    };
+    if (pending_relocalization_.valid) {
+        const SE3 pending_pose = pending_relocalization_.T_map_odom * current_lo_pose_;
+        select_first([&](auto i) { return same_cluster(result->candidates[i].T_world_imu, pending_pose); });
+    }
+    if (refinement_indices.size() < static_cast<std::size_t>(options_.relocalization_max_refinement_candidates_))
+        select_first([&](auto i) { return i < fresh_candidate_count; });
+    for (auto index : distinct_indices) {
+        if (refinement_indices.size() >= static_cast<std::size_t>(options_.relocalization_max_refinement_candidates_)) break;
+        if (std::find(refinement_indices.begin(), refinement_indices.end(), index) == refinement_indices.end())
+            refinement_indices.push_back(index);
+    }
+    std::vector<std::size_t> truncated_indices;
+    for (auto index : distinct_indices) {
+        if (std::find(refinement_indices.begin(), refinement_indices.end(), index) != refinement_indices.end()) continue;
+        truncated_indices.push_back(index);
+        LOG(INFO) << "event=LOC_RELOCALIZATION_TRUNCATED 候选达到精配数量上限 candidate="
+                  << result->candidates[index].candidate_id << " source="
+                  << (index < fresh_candidate_count ? "retrieved" : "propagated")
+                  << " precheck_overlap=" << prechecks[index].overlap_ratio
+                  << " limit=" << options_.relocalization_max_refinement_candidates_;
+    }
+    struct RefinedHypothesis {
+        std::size_t index;
+        SE3 pose;
+        MatchStats stats;
+        double refinement_score;
+        bool fresh;
+    };
+    std::vector<RefinedHypothesis> refined_hypotheses;
+    const auto refinement_begin = std::chrono::steady_clock::now();
+    bool budget_deferred = false;
 
     // 阶段 4：逐个细化并验证地图。
     for (const std::size_t index : refinement_indices) {
+        if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - refinement_begin).count() >=
+            options_.relocalization_refinement_time_budget_ms_) {
+            budget_deferred = true;
+            break;
+        }
         const auto& candidate = result->candidates[index];
         map_->LoadOnPose(candidate.T_world_imu);
         if (!UpdateGlobalMap()) {
@@ -1312,7 +1422,59 @@ bool LidarLoc::TryGlobalRelocalization(const CloudPtr& input) {
             continue;
         }
 
-        // 阶段 5：累计跨帧一致确认。
+        LOG(INFO) << "event=LOC_RELOCALIZATION_HYPOTHESIS 候选通过精配与地图检查 candidate="
+                  << candidate.candidate_id << " source=" << (index < fresh_candidate_count ? "retrieved" : "propagated")
+                  << " precheck_overlap=" << prechecks[index].overlap_ratio
+                  << " overlap=" << last_match_stats_.map_overlap_ratio
+                  << " refinement_score=" << refinement_score;
+        auto same = std::find_if(refined_hypotheses.begin(), refined_hypotheses.end(),
+            [&](const auto& h) { return same_cluster(h.pose, refined_pose); });
+        if (same == refined_hypotheses.end()) {
+            refined_hypotheses.push_back({index, refined_pose, last_match_stats_, refinement_score, index < fresh_candidate_count});
+        } else if (index < fresh_candidate_count && (!same->fresh || last_match_stats_.map_overlap_ratio > same->stats.map_overlap_ratio)) {
+            // 同簇有真实新检索的精配解时，以该解作为确认依据。
+            *same = {index, refined_pose, last_match_stats_, refinement_score, true};
+        } else if (!same->fresh && last_match_stats_.map_overlap_ratio > same->stats.map_overlap_ratio) {
+            *same = {index, refined_pose, last_match_stats_, refinement_score, false};
+        }
+    }
+
+    LOG(INFO) << "event=LOC_RELOCALIZATION_COMPARISON 重定位候选比较完成 fresh_candidates=" << fresh_candidate_count
+              << " selected=" << refinement_indices.size() << " distinct_passed=" << refined_hypotheses.size()
+              << " truncated=" << truncated_indices.size() << " budget_deferred=" << budget_deferred
+              << " attempt_ms=" << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - attempt_begin).count()
+              << " refinement_ms=" << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - refinement_begin).count();
+    const auto defer = [&](const char* reason) {
+        summary.relocalization_reason = reason;
+        last_match_stats_ = summary;
+        LOG(WARNING) << "event=LOC_RELOCALIZATION_DECISION_DEFERRED 重定位接受暂缓 reason=" << reason
+                     << " distinct_passed=" << refined_hypotheses.size()
+                     << " selected=" << refinement_indices.size() << " truncated=" << truncated_indices.size()
+                     << " fresh_candidates=" << fresh_candidate_count
+                     << " sensor_stamp=" << std::setprecision(17) << current_timestamp_;
+        return false;
+    };
+    if (attempt_health_generation != lio_health_generation_.load() || !lio_confirmation_healthy_.load()) {
+        pending_relocalization_ = PendingRelocalization{};
+        relocalization_hypotheses_.clear();
+        return defer("lio_health_changed");
+    }
+    if (budget_deferred) return defer("budget_deferred");
+    if (options_.relocalization_reject_ambiguous_ && refined_hypotheses.size() > 1) return defer("ambiguous");
+    if (!refined_hypotheses.empty()) {
+        auto winner = std::max_element(refined_hypotheses.begin(), refined_hypotheses.end(),
+            [](const auto& a, const auto& b) { return a.stats.map_overlap_ratio < b.stats.map_overlap_ratio; });
+        const auto index = winner->index;
+        const auto& candidate = result->candidates[index];
+        const auto& refined_pose = winner->pose;
+        const double refinement_score = winner->refinement_score;
+        for (auto skipped : truncated_indices) {
+            if (skipped < fresh_candidate_count && prechecks[skipped].overlap_ratio >= prechecks[index].overlap_ratio &&
+                !same_cluster(result->candidates[skipped].T_world_imu, refined_pose)) return defer("truncated_deferred");
+        }
+        if (!winner->fresh) return defer("fresh_retrieval_support_missing");
+        last_match_stats_ = winner->stats;
+        // 阶段 5：完成所有选中候选的比较后，累计新检索的同簇确认。
         const MatchStats candidate_stats = last_match_stats_;
         summary.confidence = candidate_stats.confidence;
         summary.iterations = candidate_stats.iterations;
@@ -1332,38 +1494,24 @@ bool LidarLoc::TryGlobalRelocalization(const CloudPtr& input) {
 
         // [loc-confirmation-consistency]
         // 比较 map→odom 关系，让车辆自身运动不被误判为候选跳变。
-        const SE3 T_map_odom = refined_pose * current_lo_pose_.inverse();
         const double confirmation_interval = pending_relocalization_.valid
                                                  ? current_timestamp_ - pending_relocalization_.timestamp
                                                  : 0.0;
-        const SE3 delta = pending_relocalization_.valid
-                              ? pending_relocalization_.T_map_odom.inverse() * T_map_odom
-                              : SE3();
-        const double rotation_delta_deg =
-            delta.so3().log().norm() * 180.0 / M_PI;
-        const bool consistent = pending_relocalization_.valid &&
-            confirmation_interval > 0.0 &&
-            delta.translation().norm() <=
-                options_.relocalization_confirmation_max_translation_ &&
-            rotation_delta_deg <=
-                options_.relocalization_confirmation_max_rotation_deg_;
-        const int confirmation_count = consistent
-                                           ? pending_relocalization_.confirmation_count + 1
-                                           : 1;
+        const bool confirmed = ConfirmRelocalization(refined_pose, winner->fresh);
+        const int confirmation_count = pending_relocalization_.confirmation_count;
         // [loc-confirmation-consistency]
-        pending_relocalization_.valid = true;
-        pending_relocalization_.T_map_odom = T_map_odom;
-        pending_relocalization_.pose = refined_pose;
         pending_relocalization_.candidate_id = candidate.candidate_id;
         pending_relocalization_.query_submap_size = candidate.query_submap_size;
         pending_relocalization_.score = candidate.score;
         pending_relocalization_.ndt_confidence = refinement_score;
-        pending_relocalization_.timestamp = current_timestamp_;
-        pending_relocalization_.confirmation_count = confirmation_count;
         summary.relocalization_confirmation_count = confirmation_count;
+        relocalization_hypotheses_.clear();
+        for (const auto& h : refined_hypotheses)
+            relocalization_hypotheses_.push_back({h.pose * current_lo_pose_.inverse(),
+                pending_relocalization_.created_timestamp, attempt_health_generation});
 
         // [loc-confirmation-commit]
-        if (confirmation_count < options_.relocalization_confirmation_count_) {
+        if (!confirmed) {
             summary.relocalization_reason = "awaiting_consistent_window";
             last_match_stats_ = summary;
             auto evidence = candidate_evidence(candidate,candidate_stats,EvidenceRecorder::Stage::kConfirmation,
@@ -1383,11 +1531,21 @@ bool LidarLoc::TryGlobalRelocalization(const CloudPtr& input) {
                       << options_.relocalization_refinement_backend_
                       << ", refinement_score=" << refinement_score
                       << ", overlap=" << summary.map_overlap_ratio
+                      << ", confirmation_source=fresh_retrieval"
+                      << ", confirmation_age_sec=" << current_timestamp_ - pending_relocalization_.created_timestamp
                       << ", interval=" << confirmation_interval
                       << ", pose=" << refined_pose.translation().transpose();
             return false;
         }
 
+        // 精配最后一个候选可能加载了别处地图，提交前恢复胜出解的匹配目标。
+        map_->LoadOnPose(refined_pose);
+        if (!UpdateGlobalMap()) return defer("selected_target_unavailable");
+        if (attempt_health_generation != lio_health_generation_.load() || !lio_confirmation_healthy_.load()) {
+            pending_relocalization_ = PendingRelocalization{};
+            relocalization_hypotheses_.clear();
+            return defer("lio_health_changed");
+        }
         // 阶段 6：提交接受的地图位姿。
         loc_inited_ = true;
         current_abs_pose_ = refined_pose;
@@ -1423,11 +1581,13 @@ bool LidarLoc::TryGlobalRelocalization(const CloudPtr& input) {
         last_match_stats_ = summary;
         const int accepted_confirmation_count = confirmation_count;
         pending_relocalization_ = PendingRelocalization{};
+        relocalization_hypotheses_.clear();
         global_relocalizer_->ResetQuery();
         LOG(INFO) << "GLOBAL_RELOCALIZATION[" << relocalization_backend_name_
                   << "] event=LOC_RELOCALIZATION_ACCEPTED 全局重定位已接受 candidate=" << candidate.candidate_id
                   << ", query_frames=" << candidate.query_submap_size
                   << ", confirmations=" << accepted_confirmation_count
+                  << ", confirmation_source=fresh_retrieval"
                   << ", retrieval score=" << candidate.score
                   << ", refinement_backend="
                   << options_.relocalization_refinement_backend_
@@ -1453,7 +1613,8 @@ bool LidarLoc::TryGlobalRelocalization(const CloudPtr& input) {
     summary.relocalization_reason = "all_candidates_rejected";
     last_match_stats_ = summary;
     if (best_failed_candidate) RecordFailureEvidence(input,*best_failed_candidate);
-    if (reuse_pending) pending_relocalization_ = PendingRelocalization{};
+    pending_relocalization_ = PendingRelocalization{};
+    relocalization_hypotheses_.clear();
     LOG(WARNING) << "GLOBAL_RELOCALIZATION[" << relocalization_backend_name_
                  << "] event=LOC_RELOCALIZATION_ALL_REJECTED 所有 Top-K 候选均被拒绝 count="
                  << result->candidates.size() << ", search_ms=" << result->search_time_ms;
@@ -1820,6 +1981,7 @@ void LidarLoc::UpdateMapThread() {
 void LidarLoc::SetInitialPose(SE3 init_pose) {
     UL lock(initial_pose_mutex_);
     overlap_reset_requested_.store(true);
+    confirmation_reset_requested_.store(true);
     loc_inited_ = false;
     if (match_failure_recorder_) match_failure_recorder_->ObserveTracking(false);
     // map_->ClearMap();
@@ -1838,6 +2000,8 @@ void LidarLoc::RequestGlobalRelocalization() {
     match_fail_count_ = 0;
     last_match_stats_ = MatchStats{};
     pending_relocalization_ = PendingRelocalization{};
+    relocalization_hypotheses_.clear();
+    last_relocalization_attempt_timestamp_ = -std::numeric_limits<double>::infinity();
     relocalization_event_active_ = true;
     if (global_relocalizer_) global_relocalizer_->ResetQuery();
     LOG(WARNING) << "GLOBAL_RELOCALIZATION[" << relocalization_backend_name_
@@ -2279,6 +2443,7 @@ void LidarLoc::Align(const CloudPtr& input) {
             loc_inited_ = false;
             global_relocalizer_->ResetQuery();
             pending_relocalization_ = PendingRelocalization{};
+            relocalization_hypotheses_.clear();
             LOG(WARNING) << "GLOBAL_RELOCALIZATION[" << relocalization_backend_name_
                          << "] event=LOC_TRACKING_LOST 激光定位跟踪丢失 consecutive_rejected_matches=" << match_fail_count_
                          << "，已达到连续匹配拒绝阈值";

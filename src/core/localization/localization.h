@@ -371,7 +371,7 @@ class Localization {
     /// @brief 在输入处理返回后更新完成水位，并记录超过 1 s 的回退；不代表算法接受该输入。
     void ObserveSensorProcessed(double timestamp);
     /// @brief 静止保持启用时，缓存最近 LIO 的时间、速度模长及可靠标志。
-    void ObserveLioForStaticDetector(const NavState& state);
+    void ObserveLioForStaticDetector(const NavState& state, bool tracking_healthy);
     /// @brief 静止保持启用时，缓存最近有效地图匹配时间供新鲜度检查。
     void ObserveLidarLocForStaticDetector(const LocalizationResult& result);
     /// @brief 根据 IMU 窗口、LIO、地图匹配新鲜度和因果轮速更新并返回静止保持状态。
@@ -418,6 +418,24 @@ class Localization {
     double last_static_lio_stamp_ = 0.0;  ///< 静止检测最近观察到的 LIO 时间戳（s）。
     double last_static_lio_speed_ = 0.0;  ///< 静止检测最近观察到的 LIO 速度模长（m/s）。
     bool last_static_lio_reliable_ = false;  ///< 最近 LIO 速度是否可信，可否参与静止判定。
+    struct StaticLioPose {
+        double timestamp = 0.0;
+        SE3 pose;
+        double speed = 0.0;
+    };
+    std::deque<StaticLioPose> static_lio_poses_;  ///< 仅主滤波器的可靠位姿，最多 3 s / 512 帧；高频保持不回写此状态。
+    Vec3d static_gyro_bias_ = Vec3d::Zero();  ///< 与原始 IMU 同坐标、同单位的在线零偏。
+    int static_bias_stable_updates_ = 0;
+    int static_lio_unreliable_updates_ = 0;
+    int static_lio_motion_updates_ = 0;  ///< 只按不同的主 LIO 更新计数，不能按 IMU 重复计数。
+    double static_candidate_since_ = 0.0;
+    double static_candidate_lio_stamp_ = 0.0;
+    SE3 static_candidate_lio_anchor_;  ///< 驻留起点固定，不能随历史淘汰而移动。
+    double static_cooldown_until_ = 0.0;
+    SE3 static_hold_lio_anchor_;
+    double static_guard_rotation_ = 0.0;
+    double static_guard_translation_ = 0.0;
+    bool static_reset_requested_ = false;  ///< 地图线程仅登记；传感器线程在下一 IMU 判定中清空状态。
     double last_valid_lidar_loc_stamp_ = 0.0;  ///< 静止检测最近记录的有效地图匹配时间戳（s），不是高频 PGO 输出时间。
     /// @brief 静止检测使用的有符号车体纵向轮速样本，用于按 IMU 时刻选择因果观测。
     struct StaticWheelSpeedSample {

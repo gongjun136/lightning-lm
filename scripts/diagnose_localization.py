@@ -622,6 +622,8 @@ def log_rows(path, budget, warnings, reference=None, context=None,
                     config['_map_overlap_policy'] = dict(re.findall(r'([A-Za-z_]\w*)=([^\s,]+)', line))
                 if 'event=LOC_TUM_RECORDING ' in line:
                     config['_trajectory'] = fields(line)
+                if 'event=LIO_POINT_BUDGET_CONFIG ' in line:
+                    config['_lio_point_budget_policy'] = fields(line)
             size = os.fstat(f.fileno()).st_size
             start = max(0, size - budget)
             f.seek(start)
@@ -1670,6 +1672,50 @@ def runtime_contract(logged_limits, warnings):
     return dict(status=status, expected_contract=expected, compiled=built)
 
 
+def relocalization_acceptance_report(context):
+    """确认与暂缓只按显式记录解释，不把候选收敛当作接受或位姿真值。"""
+    codes = ('LOC_RELOCALIZATION_DECISION_DEFERRED', 'LOC_RELOCALIZATION_CONFIRMATION_RESET',
+             'LOC_RELOCALIZATION_TRUNCATED', 'LOC_RELOCALIZATION_HYPOTHESIS', 'LOC_RELOCALIZATION_COMPARISON',
+             'LOC_RELOCALIZATION_CONFIRMING', 'LOC_RELOCALIZATION_ACCEPTED')
+    records = []
+    for clue in context:
+        text = clue.get('text', '')
+        event = next((c for c in codes if has_event(text, c)), None)
+        if event is None: continue
+        values = dict(re.findall(r'([A-Za-z_]\w*)=([^\s,]+)', text))
+        records.append(dict(time=clue.get('time'), event=event, reason=values.get('reason'),
+                            candidate_source=values.get('source'),
+                            confirmation_source=values.get('confirmation_source'),
+                            accepted=event == 'LOC_RELOCALIZATION_ACCEPTED',
+                            values={k: number(values.get(k)) for k in
+                                    ('candidate', 'confirmations', 'distinct_passed', 'selected', 'truncated',
+                                     'fresh_candidates', 'precheck_overlap', 'overlap', 'age_sec', 'confirmation_age_sec',
+                                     'attempt_ms', 'refinement_ms', 'budget_deferred')}))
+    return dict(records=records[-20:], latest=records[-1] if records else None,
+                retained_counts=dict(Counter(r['reason'] or r['event'] for r in records)),
+                limitation='只统计保留日志。新检索支持不等于外部真值；推进假设不是新检索。暂缓接受不等于跟踪故障。')
+
+
+def static_hold_report(context):
+    """仅解释已记录的状态切换，不从旧日志推断新守卫已启用。"""
+    records = []
+    for clue in context:
+        text = clue.get('text', '')
+        entering = has_event(text, 'LOC_STATIC_HOLD_ENTER')
+        if not entering and not has_event(text, 'LOC_STATIC_HOLD_EXIT'):
+            continue
+        values = dict(re.findall(r'([A-Za-z_]\w*)=([^\s,]+)', text))
+        records.append(dict(time=clue.get('time'), source=clue.get('source'),
+                            entering=entering, reason=values.get('reason', 'unrecorded'),
+                            evidence={key: number(values.get(key)) for key in
+                                ('timestamp', 'bias_valid', 'guard_angle_deg', 'guard_distance_m',
+                                 'lio_age', 'loc_age', 'lio_speed', 'dwell_sec', 'lio_updates',
+                                 'lio_speed_median')}))
+    return dict(records=records[-12:], retained_log_count=len(records),
+                latest=records[-1] if records else None,
+                limitation='只覆盖已读取日志中的切换；没有切换记录不能证明全程静止或无运动误保持。')
+
+
 def overlap_observation_report(startup, context, run, process):
     """独立观察证据；不加入任何故障判据或次数。"""
     policy_row = {'map_overlap_check_enabled': startup.get('tracking_map_overlap_check_enabled')}
@@ -1912,6 +1958,9 @@ def analyze(path, process, selection, warnings, log_mb=32, bag_mb=128):
                        'lidar_frame_age_sec', 'lidar_frame_recovery_count')}, _wall_ns=row_ns(latest)),
                 latest_age_sec=age, current_findings=current_findings, runtime_build=build,
                 match_snapshots=snapshots,
+                static_hold=static_hold_report(context),
+                relocalization_acceptance=relocalization_acceptance_report(context),
+                lio_point_budget_policy=dict(logged_limits.get('_lio_point_budget_policy', {})),
                 overlap_observations=overlap_observation_report(logged_limits.get('_map_overlap_policy', {}), context, run, process),
                 compute_profile=compute_profile, input_timing=input_timing, motion_evidence=motion_evidence(latest),
                 trajectory_recording=dict(logged_limits.get('_trajectory', {}),

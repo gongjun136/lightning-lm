@@ -386,6 +386,32 @@ void TestSpatialBudgetAndRecovery() {
     selection = controller.Select(stats);
     Require(selection.lidar_ids.size() == 3 && selection.max_points == 0,
             "map localization loss restores full observations");
+
+    // 启用恢复预算只限制前端降采样输出，不裁剪地图匹配输入或丢弃任何雷达。
+    load.recovery_lio_point_budget = 2200;
+    controller.Reset(config);
+    selection = controller.Select(stats);
+    Require(selection.lidar_ids == std::vector<int>({0, 1, 2}) &&
+                selection.max_points == 2200 && selection.point_stride == 1,
+            "recovery cap retains every available lidar during initialization");
+    const auto query = lightning::SelectLidarPoints(cloud, selection);
+    const auto frontend = lightning::SampleSpatiallyBalanced(query, selection.max_points);
+    Require(query->size() == cloud->size() && frontend->size() == 2200 && query != frontend,
+            "frontend cap leaves the full query input intact");
+    std::array<int, 3> recovery_sources{};
+    for (const auto& p : frontend->points) ++recovery_sources[p.lidar_id];
+    Require(recovery_sources[0] > 0 && recovery_sources[1] > 0 && recovery_sources[2] > 0,
+            "recovery sampling keeps all three sources");
+    controller.SetLocalizationGood(true);
+    controller.Observe(0.04, 0.0, true);
+    Require(controller.Select(stats).max_points == 2200, "healthy budget unchanged");
+    controller.Select(stats, 0.06);
+    controller.Observe(0.2, 0.1, false);
+    Require(controller.Select(stats).max_points == 2200 && controller.Select(stats).lidar_ids.size() == 3,
+            "unhealthy recovery uses its bounded budget and all sources");
+    controller.Observe(0.04, 0.0, true);
+    controller.SetLocalizationGood(false);
+    Require(controller.Select(stats).max_points == 2200, "map loss uses the recovery budget");
 }
 
 void TestFormalSanyAdaptiveConfigs() {
@@ -419,6 +445,15 @@ void TestFormalSanyAdaptiveConfigs() {
                     "single-lidar correction remains available under load");
             Require(config.adaptive_load.lio_point_budgets == std::vector<int>({1500, 1200, 1000}),
                     "共享配置的 LIO 点数预算应为 1500/1200/1000");
+            Require(config.adaptive_load.recovery_lio_point_budget == 2200,
+                    "初始化和恢复期前端预算独立设为 2200 点");
+            for (const int invalid : {-1, 99}) {
+                auto bad = YAML::Clone(root);
+                bad["multi_lidar"]["adaptive_load"]["recovery_lio_point_budget"] = invalid;
+                MultiLidarConfig rejected;
+                Require(!lightning::LoadMultiLidarConfig(bad, rejected, &error),
+                        "invalid recovery budgets are rejected");
+            }
             Require(config.adaptive_load.predictive &&
                         config.adaptive_load.hard_latency_sec == 0.3 &&
                         root["compute_budget"]["ndt_max_points"].as<int>() == 3500,
@@ -472,8 +507,8 @@ void TestFormalSanyAdaptiveConfigs() {
                     "primary lidar remains mandatory for tracking");
             controller.SetLocalizationGood(false);
             Require(controller.Select(full).lidar_ids.size() == static_cast<std::size_t>(count) &&
-                        controller.Select(full).max_points == 0,
-                    "quality loss restores all available observations and removes point caps");
+                        controller.Select(full).max_points == 2200,
+                    "quality loss restores all sources while bounding frontend work");
             Require(controller.Select(MakeFrameStats({0})).lidar_ids == std::vector<int>({0}),
                     "recovery can still attempt observations when only primary is available");
             controller.SetLocalizationGood(true);

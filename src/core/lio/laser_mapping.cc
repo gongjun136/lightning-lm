@@ -370,6 +370,11 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
         LOG(INFO) << "event=LIO_MULTI_LIDAR 已启用多雷达前端，雷达数量=" << multi_lidar_config_.lidars.size()
                   << ", primary id=" << multi_lidar_config_.primary_lidar_id
                   << ", reorder_window=" << multi_lidar_config_.reorder_window;
+        const auto& load = multi_lidar_config_.adaptive_load;
+        LOG(INFO) << "event=LIO_POINT_BUDGET_CONFIG 前端点数预算配置 adaptive_enabled=" << load.enabled
+                  << " normal_max_points=" << (load.lio_point_budgets.empty() ? 0 : load.lio_point_budgets.front())
+                  << " recovery_max_points=" << load.recovery_lio_point_budget
+                  << " recovery_all_sources=1 query_points_capped=0";
     }
     adaptive_lidar_load_controller_.Reset(multi_lidar_config_);
     if (multi_lidar_config_.adaptive_load.enabled && enable_skip_lidar_) {

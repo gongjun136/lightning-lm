@@ -667,6 +667,9 @@ def build_summary(report):
         'status_lines': status_lines(report),
         'map_overlap_policy': clean(d(d(report.get('overlap_observations')).get('policy'))),
         'overlap_observations': clean(d(report.get('overlap_observations'))),
+        'static_hold': clean(d(report.get('static_hold'))),
+        'lio_point_budget_policy': clean(d(report.get('lio_point_budget_policy'))),
+        'relocalization_acceptance': clean(d(report.get('relocalization_acceptance'))),
         'details': {'thresholds': thresholds, 'collector_totals': report.get('collector_totals'),
                     'window_collector_drop_delta': report.get('window_collector_drop_delta'),
                     'image_collector_counters': d(d(d(report.get('match_failure_image')).get('collector')).get('counters'))},
@@ -923,6 +926,18 @@ def render_text(s, color=False):
                    tuple(fmt(overlap.get(key)) for key in gravity_fields))
     if overlap.get('map_consistency_enabled') in (0, False, '0', 'false'):
         out.append('地图一致性总开关已关闭；此时也没有重合率测量，按原总开关语义解释')
+    budget = d(s.get('lio_point_budget_policy'))
+    if budget:
+        out.append('前端预算配置：正常最高 %s 点，初始化/恢复 %s 点（0 为不封顶）；全部来源=%s；查询点数受此上限裁剪=%s；不是实时性能验收' % (
+            fmt(budget.get('normal_max_points')), fmt(budget.get('recovery_max_points')),
+            fmt(budget.get('recovery_all_sources')), fmt(budget.get('query_points_capped'))))
+    hold = d(d(s.get('static_hold')).get('latest'))
+    if hold:
+        evidence = d(hold.get('evidence'))
+        out.append('最近静止保持切换 %s：%s；原因=%s；在线零偏有效=%s；累计转角=%s°，位移=%s m' % (
+            txt(hold.get('time')), '进入' if hold.get('entering') else '退出', txt(hold.get('reason')),
+            fmt(evidence.get('bias_valid')), fmt(evidence.get('guard_angle_deg')),
+            fmt(evidence.get('guard_distance_m'))))
     observation = d(s.get('overlap_observations'))
     latest_observation = d(observation.get('latest'))
     if latest_observation:

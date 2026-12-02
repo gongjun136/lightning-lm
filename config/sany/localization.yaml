@@ -33,6 +33,7 @@ multi_lidar:
     - 1500
     - 1200
     - 1000
+    recovery_lio_point_budget: 2200
     predictive: true
     target_latency_sec: 0.09
     hard_latency_sec: 0.3
@@ -431,7 +432,12 @@ relocalization:
   confirmation_count: 2
   confirmation_max_translation: 1.0
   confirmation_max_rotation_deg: 5.0
-  confirmation_max_interval: 1.0
+  # 从候选创建扫描计时；确认必须由不同扫描上的新检索支持，等待不续期。
+  confirmation_max_interval: 8.0
+  reject_ambiguous: true
+  candidate_separation_m: 2.0
+  candidate_separation_deg: 10.0
+  refinement_time_budget_ms: 3000.0
   kiss_matcher:
     map_precheck_min_overlap_ratio: 0.55
     map_min_overlap_ratio: 0.75
@@ -463,7 +469,7 @@ relocalization:
     # 初始化和重定位使用此门槛；跟踪阶段是否拒绝低重合率由 lidar_loc.map_overlap_check_enabled 控制。
     map_min_overlap_ratio: 0.75
     map_precheck_max_points: 5000
-    max_refinement_candidates: 1
+    max_refinement_candidates: 3
     top_k: 8
     retrieval_pool_size: 64
     candidate_batch_size: 8

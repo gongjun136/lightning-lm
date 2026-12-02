@@ -130,6 +130,16 @@ bool Localization::Init(const std::string& yaml_path, const std::string& global_
         last_static_lio_stamp_ = 0.0;
         last_static_lio_speed_ = 0.0;
         last_static_lio_reliable_ = false;
+        static_lio_poses_.clear();
+        static_gyro_bias_.setZero();
+        static_bias_stable_updates_ = 0;
+        static_lio_unreliable_updates_ = 0;
+        static_lio_motion_updates_ = 0;
+        static_candidate_since_ = static_candidate_lio_stamp_ = 0.0;
+        static_cooldown_until_ = 0.0;
+        static_hold_lio_anchor_ = SE3();
+        static_guard_rotation_ = static_guard_translation_ = 0.0;
+        static_reset_requested_ = false;
         last_valid_lidar_loc_stamp_ = 0.0;
         static_wheel_speed_history_.clear();
         last_wheel_speed_stamp_ = 0.0;
@@ -538,13 +548,21 @@ void Localization::DrainLioOutputs() {
     while (true) {
         const auto status = lio_->RunDetailed();
         if (status == LaserMapping::RunStatus::kNoData) break;
-        if (status != LaserMapping::RunStatus::kOutput) continue;
+        if (status != LaserMapping::RunStatus::kOutput) {
+            lidar_loc_->ObserveLioHealth(lio_->IsTrackingHealthy());
+            continue;
+        }
 
         // 阶段 2：更新里程计状态。
         auto lo_state = lio_->GetState();
-        ObserveLioForStaticDetector(lo_state);
+        // NavState 的默认可靠标记不代表本次 ESKF 观测真的通过；静止证据还须使用前端健康判据。
+        // 两个值都来自刚完成的 RunDetailed，读取之间没有下一次激光更新；主状态保持原样。
+        const bool lio_healthy = lio_->IsTrackingHealthy();
+        ObserveLioForStaticDetector(lo_state, lio_healthy);
 
-        lidar_loc_->ProcessLO(lo_state);
+        auto localization_lo_state = lo_state;
+        localization_lo_state.lidar_odom_reliable_ = lo_state.lidar_odom_reliable_ && lio_healthy;
+        lidar_loc_->ProcessLO(localization_lo_state);
         pgo_->ProcessLidarOdom(lo_state);
         // [localization-drain-status]
 
@@ -782,12 +800,53 @@ void Localization::ObserveSensorProcessed(double timestamp) {
     }
 }
 
-void Localization::ObserveLioForStaticDetector(const NavState& state) {
-    if (!imu_static_hold_enabled_ || state.timestamp_ <= 0.0) return;
+void Localization::ObserveLioForStaticDetector(const NavState& state, bool tracking_healthy) {
+    if (!imu_static_hold_enabled_ || !std::isfinite(state.timestamp_) || state.timestamp_ <= 0.0) return;
     std::lock_guard<std::mutex> lock(static_detector_mutex_);
+    if (static_reset_requested_) return;  // 重置边界前排出的旧帧不能进入下一轮驻留证据。
+    // 包括 double 舍入后相差不足 1 微秒的同帧状态，不重复累加计数或延长新鲜度。
+    if (state.timestamp_ <= last_static_lio_stamp_ + 1e-6) return;
+    const bool continuous = last_static_lio_stamp_ > 0.0 &&
+                            state.timestamp_ - last_static_lio_stamp_ <= 0.4;
     last_static_lio_stamp_ = state.timestamp_;
     last_static_lio_speed_ = state.GetVel().norm();
-    last_static_lio_reliable_ = state.lidar_odom_reliable_;
+    last_static_lio_reliable_ = tracking_healthy && state.pose_is_ok_ && state.lidar_odom_reliable_ &&
+                               state.GetPose().matrix().allFinite() && std::isfinite(last_static_lio_speed_);
+    static_lio_unreliable_updates_ = last_static_lio_reliable_ ? 0 : static_lio_unreliable_updates_ + 1;
+    const bool valid_bias = last_static_lio_reliable_ && state.bg_.allFinite() && state.bg_.norm() < 0.2;
+    static_bias_stable_updates_ = valid_bias
+        ? (continuous && static_bias_stable_updates_ > 0 && (state.bg_ - static_gyro_bias_).norm() <= 0.005
+               ? std::min(10, static_bias_stable_updates_ + 1) : 1)
+        : 0;
+    static_gyro_bias_ = state.bg_;
+    if (!continuous || !last_static_lio_reliable_) {
+        static_lio_poses_.clear();
+        static_candidate_since_ = static_candidate_lio_stamp_ = 0.0;
+    }
+    if (last_static_lio_reliable_) {
+        static_lio_poses_.push_back({state.timestamp_, state.GetPose(), last_static_lio_speed_});
+        while (static_lio_poses_.size() > 512 ||
+               state.timestamp_ - static_lio_poses_.front().timestamp > 3.0) {
+            static_lio_poses_.pop_front();
+        }
+    }
+    // 驻留和保持使用同一持续速度判据；单帧噪声不清空驻留。
+    // 不可靠更新不表示速度恢复；仅可靠低速可清零，避免好坏交错永久掩盖运动。
+    if (last_static_lio_reliable_) {
+        static_lio_motion_updates_ = last_static_lio_speed_ > 0.08
+                                         ? std::min(3, static_lio_motion_updates_ + 1) : 0;
+        if (!imu_static_hold_active_ && static_lio_motion_updates_ >= 3) {
+            static_candidate_since_ = static_candidate_lio_stamp_ = 0.0;
+        }
+    }
+    if (imu_static_hold_active_) {
+        if (last_static_lio_reliable_) {
+            const SE3 delta = static_hold_lio_anchor_.inverse() * state.GetPose();
+            // 保存最大偏离，不能让同一批输出中的往返运动掩盖曾经越界的状态。
+            static_guard_rotation_ = std::max(static_guard_rotation_, delta.so3().log().norm());
+            static_guard_translation_ = std::max(static_guard_translation_, delta.translation().norm());
+        }
+    }
 }
 
 void Localization::ObserveLidarLocForStaticDetector(const LocalizationResult& result) {
@@ -802,7 +861,7 @@ void Localization::ObserveLidarLocForStaticDetector(const LocalizationResult& re
 }
 
 bool Localization::UpdateImuStaticState(const IMUPtr& imu) {
-    if (!imu_static_hold_enabled_ || !imu || imu->timestamp <= 0.0) return false;
+    if (!imu_static_hold_enabled_ || !imu || !std::isfinite(imu->timestamp) || imu->timestamp <= 0.0) return false;
 
     constexpr double kWindowSec = 1.0;
     constexpr double kMinWindowSec = 0.8;
@@ -813,9 +872,15 @@ bool Localization::UpdateImuStaticState(const IMUPtr& imu) {
     constexpr double kEnterMeanAngularRate = 0.025;
     constexpr double kEnterAccelCv = 0.025;
     constexpr double kEnterLioSpeed = 0.05;
-    constexpr double kExitLioSpeed = 0.08;
-    constexpr double kExitLioSpeedWithZeroCan = 0.30;
     constexpr double kMaxLioAgeSec = 0.4;
+    constexpr double kTimestampToleranceSec = 1e-6;  // double 纪元秒的舍入误差，不放行实际未来帧。
+    constexpr double kMaxHeldLioAgeSec = 0.5;
+    constexpr double kDwellSec = 1.0;
+    constexpr double kCooldownSec = 1.0;
+    constexpr double kEnterPoseAngle = 0.2 * M_PI / 180.0;
+    constexpr double kEnterPoseDistance = 0.02;
+    constexpr double kHoldPoseAngle = 1.0 * M_PI / 180.0;
+    constexpr double kHoldPoseDistance = 0.10;
     constexpr double kMaxValidLocAgeSec = 0.8;
     constexpr double kExitGyro = 0.05;
     constexpr double kExitAccelRatio = 0.05;
@@ -828,6 +893,59 @@ bool Localization::UpdateImuStaticState(const IMUPtr& imu) {
                                  imu->angular_velocity.norm(),
                                  imu->linear_acceleration.norm()};
     std::lock_guard<std::mutex> lock(static_detector_mutex_);
+    const auto clear_window = [&] {
+        static_imu_window_.clear();
+        static_gyro_sum_ = static_gyro_sq_sum_ = 0.0;
+        static_gyro_vector_sum_.setZero();
+        static_accel_sum_ = static_accel_sq_sum_ = 0.0;
+        static_candidate_since_ = static_candidate_lio_stamp_ = 0.0;
+    };
+    const auto release = [&](const char* reason) {
+        if (imu_static_hold_active_) {
+            LOG(WARNING) << "event=LOC_STATIC_HOLD_EXIT 退出保守 IMU 静止保持 timestamp=" << std::setprecision(16)
+                         << sample.timestamp << ", reason=" << reason
+                         << ", lio_speed=" << last_static_lio_speed_
+                         << ", lio_age=" << sample.timestamp - last_static_lio_stamp_
+                         << ", loc_age=" << sample.timestamp - last_valid_lidar_loc_stamp_
+                         << ", bias_valid=" << (static_bias_stable_updates_ >= 10 && last_static_lio_reliable_ &&
+                             sample.timestamp - last_static_lio_stamp_ >= -kTimestampToleranceSec &&
+                             sample.timestamp - last_static_lio_stamp_ <= kMaxLioAgeSec)
+                         << ", gyro=" << sample.gyro_norm
+                         << ", guard_angle_deg=" << static_guard_rotation_ * 180.0 / M_PI
+                         << ", guard_distance_m=" << static_guard_translation_;
+            if (profiling::CausalTraceEnabled()) {
+                profiling::CausalEvent event;
+                event.kind = "static_decision"; event.source = "static_detector"; event.reason = reason;
+                event.stamp = sample.timestamp; event.hold = false;
+                profiling::RecordCausalEvent(event);
+            }
+            static_cooldown_until_ = sample.timestamp + kCooldownSec;
+        }
+        imu_static_hold_active_ = false;
+        static_exit_count_ = static_lio_motion_updates_ = 0;
+        static_candidate_since_ = static_candidate_lio_stamp_ = 0.0;
+    };
+    if (static_reset_requested_) {
+        release("localization_reset");
+        clear_window();
+        static_lio_poses_.clear();
+        static_bias_stable_updates_ = static_lio_unreliable_updates_ = 0;
+        // 这里重置的是静止证据，重定位本身只重置 PGO，不重置主 LIO。
+        // 保留传感器时间水位，拒绝清空之后才排出的边界前旧 LIO 状态。
+        last_static_lio_stamp_ = sample.timestamp;
+        last_valid_lidar_loc_stamp_ = 0.0;
+        last_static_lio_reliable_ = false;
+        static_reset_requested_ = false;
+        static_cooldown_until_ = sample.timestamp + kCooldownSec;
+    }
+    const bool bad_imu = !imu->angular_velocity.allFinite() || !imu->linear_acceleration.allFinite();
+    if (bad_imu || (!static_imu_window_.empty() &&
+                   (sample.timestamp <= static_imu_window_.back().timestamp ||
+                    sample.timestamp - static_imu_window_.back().timestamp > 0.05))) {
+        release("imu_gap_or_invalid");
+        clear_window();
+        if (bad_imu) return false;
+    }
     static_imu_window_.push_back(sample);
     static_gyro_sum_ += sample.gyro_norm;
     static_gyro_sq_sum_ += sample.gyro_norm * sample.gyro_norm;
@@ -846,9 +964,15 @@ bool Localization::UpdateImuStaticState(const IMUPtr& imu) {
     }
 
     const double count = static_cast<double>(static_imu_window_.size());
-    if (count < 2.0) return imu_static_hold_active_;
+    if (count < 2.0) { release("imu_window_incomplete"); return false; }
+    const double lio_age = sample.timestamp - last_static_lio_stamp_;
+    const bool fresh_lio = lio_age >= -kTimestampToleranceSec && lio_age <= kMaxLioAgeSec;
+    const bool bias_valid = fresh_lio && last_static_lio_reliable_ && static_bias_stable_updates_ >= 10;
+    // NavState::get_f 使用 gyro - bg；两者均为 IMU 轴、rad/s。
+    // 同一次判定使用一个在线零偏快照校正两个向量均值。
+    const Vec3d bias = bias_valid ? static_gyro_bias_ : Vec3d::Zero();
     const double gyro_mean = static_gyro_sum_ / count;
-    const double mean_angular_rate = (static_gyro_vector_sum_ / count).norm();
+    const double mean_angular_rate = (static_gyro_vector_sum_ / count - bias).norm();
     const double accel_mean = static_accel_sum_ / count;
     const double gyro_std = std::sqrt(std::max(0.0, static_gyro_sq_sum_ / count - gyro_mean * gyro_mean));
     const double accel_std = std::sqrt(std::max(0.0, static_accel_sq_sum_ / count - accel_mean * accel_mean));
@@ -869,14 +993,12 @@ bool Localization::UpdateImuStaticState(const IMUPtr& imu) {
         ++motion_sample_count;
         motion_window_span = age;
     }
-    const double motion_angular_rate = (motion_gyro_sum / static_cast<double>(motion_sample_count)).norm();
+    const double motion_angular_rate = (motion_gyro_sum / static_cast<double>(motion_sample_count) - bias).norm();
     const bool sustained_rotation =
         (window_span >= kMinWindowSec && mean_angular_rate >= kEnterMeanAngularRate) ||
         (motion_window_span >= kMinMotionWindowSec && motion_angular_rate >= kEnterMeanAngularRate);
-    const double lio_age = sample.timestamp - last_static_lio_stamp_;
     const double loc_age = sample.timestamp - last_valid_lidar_loc_stamp_;
-    const bool fresh_lio = lio_age >= 0.0 && lio_age <= kMaxLioAgeSec;
-    const bool fresh_valid_loc = loc_age >= 0.0 && loc_age <= kMaxValidLocAgeSec;
+    const bool fresh_valid_loc = loc_age >= -kTimestampToleranceSec && loc_age <= kMaxValidLocAgeSec;
     // CAN callbacks may be ahead of the serialized IMU worker. Select the
     // latest causal sample, not the latest arrival (and never a future zero).
     const StaticWheelSpeedSample* wheel_sample = nullptr;
@@ -941,12 +1063,46 @@ bool Localization::UpdateImuStaticState(const IMUPtr& imu) {
             fresh_wheel_speed
                 ? wheel_reports_stationary && mean_angular_rate < kEnterMeanAngularRate
                 : stable_imu_window;
-        if (window_span >= kMinWindowSec && stationary_observation && !sustained_rotation && fresh_lio &&
+        const bool enter_conditions = window_span >= kMinWindowSec && stationary_observation &&
+            !sustained_rotation && bias_valid && sample.timestamp >= static_cooldown_until_ && fresh_lio &&
             fresh_valid_loc &&
-            last_static_lio_reliable_ &&
-            last_static_lio_speed_ < kEnterLioSpeed) {
+            last_static_lio_reliable_ && static_lio_motion_updates_ < 3 && !static_lio_poses_.empty();
+        if (!enter_conditions) {
+            static_candidate_since_ = static_candidate_lio_stamp_ = 0.0;
+            return false;
+        }
+        if (static_candidate_since_ <= 0.0) {
+            static_candidate_since_ = sample.timestamp;
+            static_candidate_lio_stamp_ = static_lio_poses_.back().timestamp;
+            static_candidate_lio_anchor_ = static_lio_poses_.back().pose;
+        }
+        double previous_stamp = 0.0;
+        std::vector<double> recent_speeds;
+        for (const auto& item : static_lio_poses_) {
+            if (item.timestamp < static_candidate_lio_stamp_) continue;
+            const SE3 delta = static_candidate_lio_anchor_.inverse() * item.pose;
+            if ((previous_stamp > 0.0 && item.timestamp - previous_stamp > 0.2) ||
+                delta.so3().log().norm() > kEnterPoseAngle || delta.translation().norm() > kEnterPoseDistance) {
+                static_candidate_since_ = static_candidate_lio_stamp_ = 0.0;
+                return false;
+            }
+            previous_stamp = item.timestamp;
+            if (item.timestamp >= sample.timestamp - kDwellSec) recent_speeds.push_back(item.speed);
+        }
+        // 只用本次候选内最近 1 s 的不同可靠更新。孤立速度尖峰不抹掉位姿驻留，
+        // 但当前帧和窗口中位数仍须低速，避免历史静止样本掩盖刚开始的加速。
+        if (sample.timestamp - static_candidate_since_ < kDwellSec || recent_speeds.size() < 8 ||
+            last_static_lio_speed_ >= kEnterLioSpeed) return false;
+        std::sort(recent_speeds.begin(), recent_speeds.end());
+        const std::size_t middle = recent_speeds.size() / 2;
+        const double median_speed = recent_speeds.size() % 2
+            ? recent_speeds[middle] : (recent_speeds[middle - 1] + recent_speeds[middle]) * 0.5;
+        if (median_speed < kEnterLioSpeed) {
             imu_static_hold_active_ = true;
             static_exit_count_ = 0;
+            static_lio_motion_updates_ = 0;
+            static_hold_lio_anchor_ = static_lio_poses_.back().pose;
+            static_guard_rotation_ = static_guard_translation_ = 0.0;
             trace_decision(true, fresh_wheel_speed ? "can_stationary" : "imu_stationary");
             LOG(WARNING) << "event=LOC_STATIC_HOLD_ENTER 进入保守 IMU 静止保持 timestamp=" << std::setprecision(14)
                          << sample.timestamp << ", lio_speed=" << last_static_lio_speed_
@@ -955,11 +1111,26 @@ bool Localization::UpdateImuStaticState(const IMUPtr& imu) {
                           << ", wheel_observed=" << wheel_speed_observed_
                           << ", gyro_mean=" << gyro_mean
                           << ", mean_angular_rate=" << mean_angular_rate
-                          << ", accel_cv=" << accel_cv;
+                          << ", accel_cv=" << accel_cv
+                          << ", reason=stable_pose_dwell, bias_valid=" << bias_valid
+                          << ", bias_x=" << bias.x() << ", bias_y=" << bias.y() << ", bias_z=" << bias.z()
+                          << ", dwell_sec=" << sample.timestamp - static_candidate_since_
+                          << ", loc_age=" << loc_age
+                          << ", lio_updates=" << recent_speeds.size()
+                          << ", lio_speed_median=" << median_speed
+                          << ", guard_angle_deg=0, guard_distance_m=0";
         }
         return imu_static_hold_active_;
     }
 
+    if (window_span < kMinWindowSec) { release("imu_window_incomplete"); return false; }
+    if (lio_age < -kTimestampToleranceSec || lio_age > kMaxHeldLioAgeSec || static_lio_unreliable_updates_ >= 3) {
+        release("lio_monitor_unavailable"); return false;
+    }
+    if (static_guard_rotation_ >= kHoldPoseAngle || static_guard_translation_ >= kHoldPoseDistance) {
+        release("lio_pose_motion"); return false;
+    }
+    if (static_lio_motion_updates_ >= 3) { release("lio_speed"); return false; }
     const bool inertial_motion = sample.gyro_norm > kExitGyro ||
                                  accel_delta_ratio > kExitAccelRatio;
     // Zero traction CAN must not veto sustained rotation after parking: an
@@ -967,30 +1138,12 @@ bool Localization::UpdateImuStaticState(const IMUPtr& imu) {
     // means reject zero-mean vibration; raw IMU spikes remain gated by CAN.
     const bool imu_motion = sustained_rotation ||
                             (!wheel_reports_stationary && inertial_motion);
-    const double lio_exit_speed = wheel_reports_stationary
-                                      ? kExitLioSpeedWithZeroCan
-                                      : kExitLioSpeed;
     const bool moving = (fresh_wheel_speed &&
                          std::abs(wheel_speed_mps) > kExitWheelSpeed) ||
-                        (fresh_lio && last_static_lio_speed_ > lio_exit_speed) ||
                         imu_motion;
     static_exit_count_ = moving ? static_exit_count_ + 1 : 0;
     if (static_exit_count_ >= kExitSamples) {
-        imu_static_hold_active_ = false;
-        static_exit_count_ = 0;
-        // These flags describe the final decision sample, not all three debounce samples.
-        const unsigned flags = (fresh_wheel_speed && std::abs(wheel_speed_mps) > kExitWheelSpeed ? 1u : 0u) |
-            (fresh_lio && last_static_lio_speed_ > lio_exit_speed ? 2u : 0u) |
-            (imu_motion ? 4u : 0u);
-        static const char* reasons[] = {"none", "can", "lio", "can+lio", "imu", "can+imu", "lio+imu", "can+lio+imu"};
-        trace_decision(false, reasons[flags]);
-        LOG(WARNING) << "event=LOC_STATIC_HOLD_EXIT 退出保守 IMU 静止保持 timestamp=" << std::setprecision(14)
-                     << sample.timestamp << ", gyro=" << sample.gyro_norm
-                     << ", mean_angular_rate=" << mean_angular_rate
-                     << ", motion_angular_rate=" << motion_angular_rate
-                     << ", accel_delta_ratio=" << accel_delta_ratio
-                     << ", lio_speed=" << last_static_lio_speed_
-                     << ", wheel_speed=" << wheel_speed_mps;
+        release(imu_motion ? "imu_motion" : "can_motion");
     }
     return imu_static_hold_active_;
 }
@@ -1062,6 +1215,10 @@ void Localization::LidarLocProcCloud(const LidarLocInput& input) {
     // [localization-pgo-relocalization-reset]
     if (match_stats.relocalization_accepted) {
         pgo_->Reset();
+        {
+            std::lock_guard<std::mutex> lock(static_detector_mutex_);
+            static_reset_requested_ = true;
+        }
         LOG(WARNING) << "event=LOC_PGO_RESET 重定位接受后重置定位 PGO";
     }
     // [localization-pgo-relocalization-reset]
@@ -1090,6 +1247,10 @@ void Localization::LidarLocProcCloud(const LidarLocInput& input) {
     // [localization-pgo-map-result]
     if (stationary_map_conflict) {
         // Notify the publication/telemetry boundary above before starting recovery.
+        {
+            std::lock_guard<std::mutex> lock(static_detector_mutex_);
+            static_reset_requested_ = true;
+        }
         pgo_->Reset();
         lidar_loc_->RequestGlobalRelocalization();
     } else {
@@ -1367,6 +1528,10 @@ void Localization::SetExternalPose(const Eigen::Quaterniond& q, const Eigen::Vec
     if (lidar_loc_) {
         lidar_loc_->SetInitialPose(SE3(q, t));
         if (pgo_) pgo_->Reset();
+    }
+    {
+        std::lock_guard<std::mutex> static_lock(static_detector_mutex_);
+        static_reset_requested_ = true;
     }
 }
 

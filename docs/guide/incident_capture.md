@@ -166,6 +166,8 @@ bash ~/Sany/run_loc.sh --diagnose /路径/事件目录
 
 常见事件码包括 `LOC_INITIAL_POSE_UNSET`、`LOC_MATCH_FAILED`、`LOC_INIT_MATCH_FAILED`、`LOC_OUTPUT_DISABLED`、`LOC_OUTPUT_STOPPED`、`LOC_OUTPUT_RECOVERED`、`LOC_SENSOR_QUEUE_LAG`、`LOC_SENSOR_QUEUE_RECOVERED`、`LIO_STALE_CORRECTION_DROPPED`、`LIO_ADAPTIVE_LOAD_CHANGED`、`LOC_RELOCALIZATION_ACCEPTED`、`LOC_TRACKING_LOST`、`LOC_CAN_SPEED_IGNORED`、`IMU_LONG_INTERVAL`、`SOLID_CLOUD_LOAD_FAILED`、`SOLID_TARGET_BUILD_FAILED` 和 `SOLID_QUERY_PREPARE_FAILED`。队列延迟使用 `lag_sec`，自适应负载级别变化使用 `from_step`（变化前级别）和 `to_step`（变化后级别）；`age`、`hard_deadline`、`processing_ms`、`latency_ms`、`tracking_healthy` 等原有字段仍按原名称读取。
 
+`LIO_POINT_BUDGET_CONFIG` 记录正常跟踪及初始化/恢复的前端点数上限，诊断 JSON 的 `lio_point_budget_policy` 保留该配置。`recovery_lio_point_budget=0` 表示沿用旧的不封顶行为；当前配置为 2200，正常预算仍为 1500/1200/1000。恢复时保留全部可用雷达，在体素过滤后对前端匹配点云做空间均衡采样，重定位检索、预检和精配使用的查询输入不受这个上限裁剪。`LIO_BENCH_FRAME` 的 `point_budget`、`output_points`、`tracking_healthy` 与过期校正事件应一起检查；配置上限不是实时验收通过的证据，也不改变 0.3 秒过期阈值或重定位健康确认条件。
+
 例如，以下仅为格式示意，并非实际采集结果，也不能据此判断物理根因：
 
 ```text
@@ -394,3 +396,14 @@ python3 scripts/test_diagnose_localization.py
 
 
 数值异常退出：`ndt_numerical_failure=1` 表示 NDT 的计算状态、更新方向或线搜索返回的步长不是有限数值，本次配准立即中止。日志及匹配快照仍保存实际分数、候选位姿和迭代次数；即使异常发生在最后一次允许的迭代，也记录 `ndt_budget_exhausted=0`，拒绝码为 `ndt_numerical_failure`，不进入单帧／200 ms 容忍。未执行 NDT 的快照将该数值异常字段记为 `null`；旧日志缺少该字段时保持原有解析。
+
+## 静止保持切换诊断
+
+> **静止保持说明：** 进入静止保持前，需要连续至少 1 秒同时满足以下条件：轮速近零或惯性严格静止；在线陀螺零偏有效，且扣除零偏后角速度低；激光惯性前端新鲜、可靠，位姿相对本次驻留起点变化不超过 0.2° / 2 cm；地图结果新鲜。速度单独使用本次候选内最近 1 秒至少 8 次不同可靠更新的中位数，且进入当帧速度也须小于 0.05 m/s。孤立速度尖峰不清空驻留，连续 3 次可靠更新大于 0.08 m/s 则清空；旧静止历史不参与当前窗口统计。退出后有 1 秒冷却，之后须重新完成驻留才能再次进入。保持期间，出现以下任一情况即退出：相对进入点的累计转角或位移达到守卫值；前端连续 3 次可靠更新速度超限；轮速超限；持续转动；前端或惯性数据过期。退出只表示恢复正常跟踪，不是定位失败，也不会触发重定位；退出时位姿可能有小幅修正。日志字段包括 reason、bias_valid、guard_angle_deg、guard_distance_m、lio_age、loc_age，以及进入时的零偏分量、驻留时间、最近窗口样本数 lio_updates 和速度中位数 lio_speed_median；旧日志中缺失的字段显示为"未知"。事件回放基于冷启动切片，零偏和局部地图为重新估计的结果，不代表原运行的内部状态。
+# 重定位候选确认与上料口工况
+
+重定位精配成功不直接提交地图基准。每次尝试由新扫描执行受原有节流控制的检索；精配前后分别去重，在数量上限内比较待确认簇和新的竞争簇。选中候选全部完成精配、地图验证后才决策。多个空间解同时通过时记录 `LOC_RELOCALIZATION_DECISION_DEFERRED reason=ambiguous`，不增加确认次数。`budget_deferred` 表示预算不足而未完成比较，`truncated_deferred` 表示未精配的新竞争簇预检分数不低于胜出解；两者均不能解释为没有竞争解。预算在候选之间检查，单个求解仍受原迭代上限约束，不是强制中断的墙钟上限。
+
+接受需要不同扫描上的两次新检索支持同一地图到里程计变换。`source=propagated` 只是旧解推进得到的竞争假设，不能增加新检索确认次数，也没有本帧检索 ID 或得分。待确认窗口从创建扫描计时，等待不续期；过期、真实前端不健康或外部重置会清除确认。`LOC_RELOCALIZATION_CONFIRMATION_RESET` 给出原因；节流无结果时保留窗口。候选上限与有限检索仍可能遗漏竞争峰，不能宣称排除了全部全局歧义。
+
+跟踪阶段保留 `lidar_loc.map_overlap_check_enabled=false`：已知上料口存在正确匹配但绝对重合率偏低的工况，本次不增加绝对重合率剔除或接受后全局搜索。低重合率事件仍是观察记录；NDT 局部收敛及日志“成功”不等于外部真值。此次修复针对错误落点进入地图基准的入口，不保证识别所有接受后才显现的错误跟踪。运行验证应分别报告正常恢复率、接受延迟、歧义/截断/预算/过期次数，并说明是否覆盖上料口数据。
