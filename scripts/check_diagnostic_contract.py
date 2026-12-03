@@ -16,6 +16,7 @@ SOURCES = (
     'src/core/lio/multi_lidar_fusion.h',
     'src/core/lio/multi_lidar_fusion.cc',
     'src/core/lio/laser_mapping.h',
+    'src/core/lio/initial_map_readiness.h',
     'src/core/localization/localization.h',
     'src/core/lio/laser_mapping.cc',
     'src/core/lio/imu_processing.hpp',

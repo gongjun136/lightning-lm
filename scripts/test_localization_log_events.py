@@ -7,10 +7,27 @@ import unittest
 
 import analyze_localization_health_log as health
 import diagnose_localization as d
-from localization_log_events import any_event, has_event, LEGACY_EVENTS
+from localization_log_events import any_event, has_event, LEGACY_EVENTS, CONTEXT_EVENTS
 
 
 class LocalizedLogTests(unittest.TestCase):
+    def test_seed_readiness_is_context_not_tracking_success(self):
+        for event in ('LIO_SEED_NOT_READY', 'LIO_FIRST_SCAN', 'LIVOX_FRAME_CLOCK_RESET'):
+            line = f'event={event} 中文诊断 finite_points=96 timed_out=1'
+            self.assertTrue(any_event(line, CONTEXT_EVENTS))
+            self.assertFalse(has_event(line, 'LOC_RELOCALIZATION_ACCEPTED'))
+            self.assertFalse(has_event(line, 'LOC_OUTPUT_RECOVERED'))
+        protections = {}
+        d.record_runtime_protection(protections, 'lio_seed_not_ready',
+            'event=LIO_SEED_NOT_READY 首帧未就绪',
+            dict(_time='t', _source='fixture', reason='too_few_points',
+                 finite_points=96, primary_present=1, second_variance_m2=0.0,
+                 waiting_sec=10.1, timed_out=1))
+        evidence = protections['lio_seed_not_ready']['evidence']
+        self.assertEqual(evidence['finite_points'], 96)
+        self.assertEqual(evidence['reason'], 'too_few_points')
+        self.assertEqual(evidence['timed_out'], 1)
+
     def test_every_legacy_event_and_arbitrary_chinese_prose(self):
         for code, markers in LEGACY_EVENTS.items():
             with self.subTest(code=code):

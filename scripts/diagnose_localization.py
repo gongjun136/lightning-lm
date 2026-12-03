@@ -510,6 +510,10 @@ def record_runtime_protection(protections, key, line, row):
     if key == 'stale_lidar_correction':
         title = '过期 LIO 校正被丢弃'
         evidence = {k: row[k] for k in ('age', 'hard_deadline') if k in row}
+    elif key == 'lio_seed_not_ready':
+        title = '首帧局部地图未就绪，继续等待合格点云'
+        evidence = {k: row[k] for k in ('reason', 'finite_points', 'primary_present',
+                                       'second_variance_m2', 'waiting_sec', 'timed_out') if k in row}
     else:
         title = '自适应雷达负载级别变化'
         evidence = {k: row[k] for k in ('processing_ms', 'latency_ms', 'tracking_healthy') if k in row}
@@ -643,6 +647,8 @@ def log_rows(path, budget, warnings, reference=None, context=None,
                         protection_key = 'stale_lidar_correction'
                     elif has_event(line, 'LIO_ADAPTIVE_LOAD_CHANGED'):
                         protection_key = 'adaptive_lidar_load_step'
+                    elif has_event(line, 'LIO_SEED_NOT_READY'):
+                        protection_key = 'lio_seed_not_ready'
                 contextual = context is not None and (
                     any_event(line, CONTEXT_EVENTS) or
                     any(marker in line for marker in ('GLOBAL_RELOCALIZATION[', 'SOLID_KISS_REJECT')))

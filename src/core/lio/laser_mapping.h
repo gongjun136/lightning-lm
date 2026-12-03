@@ -87,6 +87,7 @@ struct WheelSpeedDrStats {
  * @see @ref laser_mapping_module
  */
 class LaserMapping {
+    friend class LaserMappingSeedTestPeer;
    public:
     /// 一次运行的输入消费与输出状态。
     enum class RunStatus {
@@ -502,6 +503,9 @@ class LaserMapping {
     int scan_count_ = 0;                ///< ROS2 和 Livox 消息重载预处理时的扫描计数
     int publish_count_ = 0;             ///< 数值有效的 IMU 输入计数；时间顺序检查前递增。
     bool flg_first_scan_ = true;        ///< 是否为第一帧扫描（用于初始化判断）
+    double seed_wait_started_time_ = -1.0;  ///< 首次弱首帧被拒的传感器时间；超时不会放行。
+    std::size_t seed_rejected_frames_ = 0;
+    bool seed_timeout_reported_ = false;
     bool flg_EKF_inited_ = false;       ///< 首帧后地图筛选的时间门槛是否满足，并非 IMU 或 ESKF 初始化标志
     double lidar_mean_scantime_ = 0.0;  ///< 激光雷达平均扫描时间（用于时间统计和性能监控）
     int scan_num_ = 0;                  ///< 有效点内时长均值的累计样本数

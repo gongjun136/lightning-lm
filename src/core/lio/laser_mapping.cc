@@ -14,6 +14,7 @@
 #include "common/pcd_io.h"
 #include "core/lightning_math.hpp"
 #include "laser_mapping.h"
+#include "core/lio/initial_map_readiness.h"
 
 #include <opencv2/core/mat.hpp>
 #include <opencv2/highgui.hpp>
@@ -936,9 +937,49 @@ LaserMapping::RunStatus LaserMapping::RunDetailed() {
     // 阶段 3：处理首帧建图与固定跳帧。
     // 第一帧没有可匹配的局部地图，因此不做ESKF观测更新，直接把去畸变点云转到世界系作为初始地图。
     if (flg_first_scan_) {
+        const int primary_id = multi_lidar_config_.enabled ? multi_lidar_config_.primary_lidar_id : 0;
+        const auto readiness = EvaluateInitialMapReadiness(*scan_undistort_, primary_id);
+        if (!readiness.ready) {
+            last_tracking_healthy_ = false;
+            ++seed_rejected_frames_;
+            if (seed_wait_started_time_ < 0.0) seed_wait_started_time_ = measures_.lidar_end_time_;
+            const double waiting_sec = std::max(0.0, measures_.lidar_end_time_ - seed_wait_started_time_);
+            const bool report_timeout = !seed_timeout_reported_ && waiting_sec >= 10.0;
+            if (seed_rejected_frames_ == 1 || report_timeout) {
+                LOG(WARNING) << "event=LIO_SEED_NOT_READY 首帧局部地图未就绪，继续等待合格点云"
+                             << " reason=" << readiness.reason
+                             << " finite_points=" << readiness.finite_points
+                             << " primary_present=" << readiness.primary_present
+                             << " second_variance_m2=" << readiness.second_variance_m2
+                             << " waiting_sec=" << waiting_sec
+                             << " timed_out=" << report_timeout;
+            }
+            seed_timeout_reported_ = seed_timeout_reported_ || report_timeout;
+            debug_event::ReportState("lio_seed_not_ready", true,
+                                     "首帧点云不足以建立局部地图，继续等待",
+                                     "首帧点云已就绪", std::chrono::seconds(10));
+            emit_pipeline_benchmark("seed_not_ready", readiness.finite_points);
+            return RunStatus::kConsumed;
+        }
+        debug_event::ReportState("lio_seed_not_ready", false,
+                                 "首帧点云不足以建立局部地图，继续等待",
+                                 "首帧点云已就绪", std::chrono::seconds(10));
+        if (readiness.finite_points != scan_undistort_->size()) {
+            CloudPtr finite_cloud(new PointCloudType());
+            finite_cloud->header = scan_undistort_->header;
+            finite_cloud->reserve(readiness.finite_points);
+            for (const auto& point : scan_undistort_->points) {
+                if (std::isfinite(point.x) && std::isfinite(point.y) && std::isfinite(point.z)) {
+                    finite_cloud->push_back(point);
+                }
+            }
+            scan_undistort_ = std::move(finite_cloud);
+        }
         profiling::Stopwatch initial_map_profile_timer(profiling_enabled);
         const auto initial_map_start = BenchClock::now();
-        LOG(INFO) << "event=LIO_FIRST_SCAN 首帧点云 points=" << scan_undistort_->size();
+        LOG(INFO) << "event=LIO_FIRST_SCAN 首帧点云 points=" << scan_undistort_->size()
+                  << " waiting_sec=" << (seed_wait_started_time_ < 0.0 ? 0.0 :
+                      std::max(0.0, measures_.lidar_end_time_ - seed_wait_started_time_));
 
         state_point_ = kf_.GetX();
         scan_down_world_->resize(scan_undistort_->size());

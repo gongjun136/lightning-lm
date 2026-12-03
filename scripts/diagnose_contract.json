@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "contract_id": "7ce1fd4b96638a7466d8593dc596d7f0c8ea9bac90918abc22393ec97817d603",
+  "contract_id": "68564c1ffd0b58566e413762f3b67168270ca3583fd680ab5dbac8b0a97a4fce",
   "reviewed_sources": {
     "src/app/run_loc_online.cc": "591157fd97cc5998bf128d3fa3bc857820d5dbd1f5d4064aea16f0b4e621699f",
     "src/utils/input_timing_monitor.h": "b08b61cafb01e9d75c0aba7cf4e36a3db75f3efa61a9e1d9cfa33ec8dd3dc3ec",
@@ -8,9 +8,10 @@
     "src/core/localization/radar_input_frame_monitor.h": "3bc921e72c54ccc9b0b4db4b5b117ca34bc9348d018e8dc99bf65445c371f912",
     "src/core/lio/multi_lidar_fusion.h": "d3760e5c0119a79a2552fa7be2485f3bd376037c829534a6c613e9c499325eb4",
     "src/core/lio/multi_lidar_fusion.cc": "cd31e3f4985802bc34b50eff197e4a09a3c6945d79033456b170f5ce6a357ce7",
-    "src/core/lio/laser_mapping.h": "22556a8af1f884680b6232073529190f8cd040f85a35b969aa7633fadd04213a",
+    "src/core/lio/laser_mapping.h": "7f632e5bb12329f2177b189f2d29c7c6253a2ddc6182e1d820004c5bbb8edaa3",
+    "src/core/lio/initial_map_readiness.h": "58c807c84a4cc0ed4dc23a3d926652142a6d180c1177b929f0843f9488d933bc",
     "src/core/localization/localization.h": "eb18dc8836cd1d7e5f46ed54ba648da3f314bc98bfc829cf090bb47beb483980",
-    "src/core/lio/laser_mapping.cc": "39859f7e7d34a6e9302787fab65346975e3ffea41e3dc1b4323649c537ed2b63",
+    "src/core/lio/laser_mapping.cc": "d7de57bd28484bf54d882267e5570ed6f25b0d7017504b2f89b6d43a19968e78",
     "src/core/lio/imu_processing.hpp": "a17d09ffb91dceabed16add3680969f0cd49facec070dc4305e6e193f560dddd",
     "src/core/localization/lidar_loc/lidar_loc.cc": "0628914acccb6ef44a52a8c4f7d232749f336ae4d66ece57092e4d1108368e9b",
     "src/core/localization/lidar_loc/lidar_loc.h": "395ac93d9faedd6f956b31587dceed6ff0800b73597a2e3ba2242ecb90a54bd6",
@@ -36,14 +37,14 @@
     "src/utils/online_logging.cc": "8d4537cd4aafa37d3a5342bbac5650e21a00a43c24d4be055dfd47d00bb2e4ad",
     "src/utils/online_logging.h": "591b85ee197da2ae69b7fe3315823cd9f712f1faf49dc6e6bfc934615801d6a2",
     "scripts/compute_profile_report.py": "6ee3847d08faa59fb855a1188b01d71aa163002c05c68b0d66d9fc1532016f98",
-    "scripts/diagnose_localization.py": "932963895adc7eae8b61c31d994da680f28fc1d044fcee4d85424204779e7a46",
+    "scripts/diagnose_localization.py": "1bd6f1098464d57bb8d40d1bf45321fcdb2801492bb91cb9706965698eb078ad",
     "scripts/diagnostic_summary.py": "0e7f1da3ea3877e62c1180551f50d63868e0fb8db865d1933abb7662ed0640ab",
     "scripts/radar_input_diagnostics.py": "a6358aac5d44168dc8b5f8bbebcb5a72273223074275ba86929c723b9385bb08",
     "scripts/diagnostic_history_layout.py": "8dc7786b192b5d24cd787e5fc7c8c6566272f54de37f05605a466a39ecb948e0",
     "scripts/translation_diagnostics.py": "c47e2779d1b7ff3b3b0a816ee43aff7ec5290e6193f1f91a1a8eb3c6ccca8847",
     "scripts/overlap_diagnostics.py": "46a00ce75acb5d81421edb93c16237b7ecba950f01b8810a903bd4305c166613",
     "scripts/match_failure_birdseye.py": "d17e72ccd5f02f5d93598d1a528e9379b7c8a5ed32f1e4a18edc57a6c3adf59f",
-    "scripts/localization_log_events.py": "c992d1cf605666a2d3bba640653763ffb67ef6b809e54cbe7a92e3fa615a9e05",
+    "scripts/localization_log_events.py": "d35ddbb7d19e5a94173572f2d319ebf835e101a94d74fd4aa3a57ed120ef37e4",
     "scripts/analyze_localization_health_log.py": "92a12e1e3046483ba03bbadf316ed05b79f723e90d59a06cea4f316ea8f4656f",
     "scripts/run_sany_lidar_loc.sh": "caef162d73ddcb001e6a0cd2ab5bf09c61c44004333e85097f720cf9ec0e8f1c",
     "src/core/system/loc_system.cc": "d7d639818b6734c8e8f0fdb6121add2f0d8771cecbac50f0ea3e14ecc84a9bdb",
@@ -51,6 +52,6 @@
     "config/sany/localization.yaml#diagnostics": "8adb44af7124f6e95095f3be3ac370655677e59593e548600ed694bb67eec97a",
     "config/sany/localization.yaml#relocalization": "1312b56d8a9ca44388ccb129ec5eb3312b6ed5c13d3856e3544d9ebe2dbffb81",
     "config/sany/localization.yaml#lidar_loc": "44b5f311b89dbd394f24afd34b1c393d078b95e0db33214cb7028b1a7d165f78",
-    "workspace.repos": "1013e851200593c7c105793711ce241d0534691ac41d19593e2aaf334f4c19e9"
+    "workspace.repos": "38dee88c60ef3a725d767c5bcb1eb247410b1270371442aa182626c0858ccf94"
   }
 }
