@@ -12,7 +12,8 @@ from localization_log_events import any_event, has_event, LEGACY_EVENTS, CONTEXT
 
 class LocalizedLogTests(unittest.TestCase):
     def test_seed_readiness_is_context_not_tracking_success(self):
-        for event in ('LIO_SEED_NOT_READY', 'LIO_FIRST_SCAN', 'LIVOX_FRAME_CLOCK_RESET'):
+        for event in ('LIO_SEED_NOT_READY', 'LIO_FIRST_SCAN', 'LIVOX_FRAME_CLOCK_RESET',
+                      'LIVOX_FRAME_RECOVERY_LIMIT'):
             line = f'event={event} 中文诊断 finite_points=96 timed_out=1'
             self.assertTrue(any_event(line, CONTEXT_EVENTS))
             self.assertFalse(has_event(line, 'LOC_RELOCALIZATION_ACCEPTED'))

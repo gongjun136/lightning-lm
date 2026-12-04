@@ -10,7 +10,7 @@ repositories:
   livox_ros_driver2:
     type: git
     url: git@github.com:gongjun136/livox_ros_driver2.git
-    version: 67ef94f6268aca5e9513ebfe5c04c2bfcf262f08
+    version: ecf3e6b5e094b9c1fe4374d9d98d3dc4b5064f73
   Livox-SDK2:
     type: git
     url: git@github.com:gongjun136/Livox-SDK2.git
