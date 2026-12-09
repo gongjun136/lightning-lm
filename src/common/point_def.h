@@ -20,13 +20,15 @@ struct PointXYZIT {
     PCL_ADD_INTENSITY
     double time = 0.0;  ///< 点相对当前扫描起始时刻的时间偏移（ms），用于去畸变。
     std::uint8_t lidar_id = 0;  ///< 点所属的原始雷达 ID，降采样时保留实际来源。
+    std::uint8_t tag = 0;  ///< Livox 原始点标签，随点保留完整字节。
     PointXYZIT() = default;
     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 };
 
 POINT_CLOUD_REGISTER_POINT_STRUCT(PointXYZIT,
                                   (float, x, x)(float, y, y)(float, z, z)(float, intensity, intensity)
-                                      (double, time, time)(std::uint8_t, lidar_id, lidar_id))
+                                      (double, time, time)(std::uint8_t, lidar_id, lidar_id)
+                                      (std::uint8_t, tag, tag))
 struct PointRobotSense {
     PCL_ADD_POINT4D
     PCL_ADD_INTENSITY

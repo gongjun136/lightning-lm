@@ -1345,6 +1345,7 @@ void LaserMapping::ProjectKFs(CloudPtr cloud, int size_limit) {
             pcl_pt.y = p.y();
             pcl_pt.z = p.z();
             pcl_pt.intensity = pt.intensity;
+            pcl_pt.tag = pt.tag;
 
             cloud->push_back(pcl_pt);
             cnt++;

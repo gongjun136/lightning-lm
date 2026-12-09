@@ -54,10 +54,11 @@ int main() {
     Pose b=a;b.stamp=1.1;b.map_from_output=SE3(SO3(),Vec3d(1,0,0));buf.Add(b);
     Pose middle;Require(buf.At(1.05,middle)&&std::abs(middle.map_from_output.translation().x()-0.5)<1e-12,"interpolation");
     Require(!buf.At(1.11,middle)&&!buf.At(0.99,middle),"no extrapolation");
-    CloudPtr points(new PointCloudType);PointType v;v.x=9;v.y=0;v.z=0;v.time=0;points->push_back(v);
-    v.x=8;v.time=100;points->push_back(v);CloudPtr out;SE3 end;
+    CloudPtr points(new PointCloudType);PointType v;v.x=9;v.y=0;v.z=0;v.time=0;v.tag=0x09;points->push_back(v);
+    v.x=8;v.time=100;v.tag=0xD9;points->push_back(v);CloudPtr out;SE3 end;
     Require(Deskew(points,1,1.1,SE3(SO3(),Vec3d(1,0,0)),buf,out,end),"deskew with sensor lever arm");
     Require(std::abs(out->points[0].x-9)<1e-6&&std::abs(out->points[1].x-9)<1e-6,"static wall restored in end rear frame");
+    Require(out->points[0].tag==0x09&&out->points[1].tag==0xD9,"deskew preserves each original tag");
     PoseBuffer turn(2,0.11);
     Pose start;start.stamp=2;start.global_valid=true;turn.Add(start);
     Pose finish=start;finish.stamp=2.1;

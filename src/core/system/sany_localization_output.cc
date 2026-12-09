@@ -216,7 +216,7 @@ sensor_msgs::msg::PointCloud2 MakeCloudMessage(const CloudPtr& cloud, double beg
             *y = static_cast<float>(transformed.y());
             *z = static_cast<float>(transformed.z());
             *intensity = point.intensity;
-            *tag = 0;
+            *tag = point.tag;
             *line = point.lidar_id;
             *timestamp = begin_time + point.time * 1e-3;
             ++x;

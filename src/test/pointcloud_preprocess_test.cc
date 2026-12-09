@@ -120,6 +120,7 @@ int main() {
     CHECK(output->size() == 1);
     CHECK(output->front().x == valid.x);
     CHECK(output->front().lidar_id == 0);
+    CHECK(output->front().tag == valid.tag);
     CHECK(output->front().time == 1.0);
 
     const auto seconds_output = Process(preprocess, MakeLivoxPointCloud2(1784720155.95));
@@ -131,6 +132,17 @@ int main() {
         Process(preprocess, MakeLivoxPointCloud2(1784720155950000000.0));
     CHECK(nanoseconds_output->size() == 1);
     CHECK(std::abs(nanoseconds_output->front().time - 50.0) < 1e-3);
+
+    // 同时覆盖粘连、微粒、其它属性及保留位，原始标签不能被掩码或重编码。
+    for (const std::uint8_t tag : {0x00, 0x01, 0x04, 0x09, 0x10, 0x19, 0xCF, 0xDF}) {
+        valid.tag = tag;
+        const auto custom = Process(preprocess, MakeTwoPointMessage(valid));
+        CHECK(custom->size() == 1 && custom->front().tag == tag);
+        auto message = MakeLivoxPointCloud2(1784720155950000000.0);
+        *sensor_msgs::PointCloud2Iterator<std::uint8_t>(*message, "tag") = tag;
+        const auto standard = Process(preprocess, message);
+        CHECK(standard->size() == 1 && standard->front().tag == tag);
+    }
 
     std::cout << "pointcloud_preprocess_test passed\n";
 #undef CHECK

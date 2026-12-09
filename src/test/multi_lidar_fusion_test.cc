@@ -29,7 +29,7 @@ void Require(bool condition, const char* message) {
     }
 }
 
-CloudPtr MakeCloud(double x, double time_ms = 99.0) {
+CloudPtr MakeCloud(double x, double time_ms = 99.0, std::uint8_t tag = 0) {
     CloudPtr cloud(new PointCloudType);
     PointType point;
     point.x = x;
@@ -37,6 +37,7 @@ CloudPtr MakeCloud(double x, double time_ms = 99.0) {
     point.z = 0.0;
     point.intensity = 1.0;
     point.time = time_ms;
+    point.tag = tag;
     cloud->push_back(point);
     return cloud;
 }
@@ -62,16 +63,18 @@ MultiLidarConfig MakeConfig() {
 
 void TestCompleteFrameAndTransform() {
     MultiLidarFrameAssembler assembler(MakeConfig());
-    Require(assembler.AddCloud(0, 100.0000, MakeCloud(1.0)), "add lidar0");
-    Require(assembler.AddCloud(1, 100.0004, MakeCloud(1.0)), "add lidar1");
-    Require(assembler.AddCloud(2, 100.0002, MakeCloud(1.0)), "add lidar2");
-    Require(assembler.AddCloud(3, 100.0001, MakeCloud(1.0)), "add lidar3");
+    const std::array<std::uint8_t, 4> tags{0x00, 0x01, 0x04, 0xD9};
+    Require(assembler.AddCloud(0, 100.0000, MakeCloud(1.0, 99.0, tags[0])), "add lidar0");
+    Require(assembler.AddCloud(1, 100.0004, MakeCloud(1.0, 99.0, tags[1])), "add lidar1");
+    Require(assembler.AddCloud(2, 100.0002, MakeCloud(1.0, 99.0, tags[2])), "add lidar2");
+    Require(assembler.AddCloud(3, 100.0001, MakeCloud(1.0, 99.0, tags[3])), "add lidar3");
     FusedLidarFrame frame;
     Require(assembler.PopReady(frame), "complete frame is ready");
     Require(frame.cloud->size() == 4, "complete frame has four points");
     Require(!frame.stats.partial, "complete frame is not partial");
     for (const auto& point : frame.cloud->points) {
         Require(std::abs(point.x - (1.0 + point.lidar_id)) < 1e-6, "point transformed to primary");
+        Require(point.tag == tags[point.lidar_id], "fusion and time sorting preserve each source tag");
     }
     Require(std::abs(frame.stats.end_time - 100.0994) < 1e-6, "end timestamp includes header offset");
 }
@@ -139,11 +142,15 @@ void TestDownsampleKeepsRealIds() {
     auto b = MakeCloud(0.02)->front();
     a.lidar_id = 0;
     b.lidar_id = 3;
+    a.tag = 0x01;
+    b.tag = 0x08;
     cloud->push_back(a);
     cloud->push_back(b);
     const auto filtered = lightning::DownsamplePreservingSource(cloud, 1.0);
     Require(filtered->size() == 1, "same voxel has one representative");
     Require(filtered->front().lidar_id == 0 || filtered->front().lidar_id == 3, "source id is not averaged");
+    Require(filtered->front().tag == (filtered->front().lidar_id == 0 ? a.tag : b.tag),
+            "voxel representative keeps its original tag without averaging");
 }
 
 void TestBodyAlignedSelfPointFilter() {

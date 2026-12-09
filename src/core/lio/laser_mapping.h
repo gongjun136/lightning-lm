@@ -352,6 +352,7 @@ class LaserMapping {
         po.intensity = pi.intensity;
         po.time = pi.time;
         po.lidar_id = pi.lidar_id;
+        po.tag = pi.tag;
     }
 
     /** @brief 将非空点云和统计加入 LIO 队列，拒绝时间倒退。

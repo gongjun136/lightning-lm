@@ -309,6 +309,7 @@ int main() {
     point.intensity = 4.0F;
     point.time = 50.0;
     point.lidar_id = 3;
+    point.tag = 0xD9;
     cloud->push_back(point);
     cloud->is_dense = true;
 
@@ -332,7 +333,7 @@ int main() {
     Require(Near(*rear_x, expected_rear_point.x()) && Near(*rear_y, expected_rear_point.y()) &&
                 Near(*rear_z, expected_rear_point.z()),
             "rear cloud rotates first and adds the positive lidar lever arm");
-    Require(*rear_tag == 0 && *rear_line == 3, "tag and source line fields");
+    Require(*rear_tag == point.tag && *rear_line == 3, "original tag and source line fields");
     Require(Near(*rear_timestamp, 10.05), "absolute point timestamp");
 
     const SE3 T_map_lidar(SO3::exp(Vec3d(0.1, -0.2, 0.3)), Vec3d(5.0, 6.0, 7.0));
@@ -370,6 +371,8 @@ int main() {
     const auto map_cloud = MakeCloudMessage(cloud, 10.0, 10.1, T_map_lidar, "map");
     Require(map_cloud.header.frame_id == "map" && map_cloud.header.stamp == rear_cloud.header.stamp,
             "same lidar batch uses the same timestamp in rear and map frames");
+    Require(*sensor_msgs::PointCloud2ConstIterator<std::uint8_t>(map_cloud, "tag") == point.tag,
+            "map projection preserves the original tag");
     sensor_msgs::PointCloud2ConstIterator<float> map_x(map_cloud, "x"), map_y(map_cloud, "y"), map_z(map_cloud, "z");
     const Vec3d expected_map_point = T_map_lidar * raw_point;
     Require(Near(*map_x, expected_map_point.x(), 1e-5) && Near(*map_y, expected_map_point.y(), 1e-5) &&

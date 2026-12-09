@@ -91,6 +91,7 @@ void PointCloudPreprocess::LivoxPointCloud2Handler(const sensor_msgs::msg::Point
         added_pt.y = y;
         added_pt.z = z;
         added_pt.intensity = *iter_intensity;
+        added_pt.tag = tag;
 
         // [sensor-livox-pointcloud2-time]
         const double timestamp = *iter_timestamp * livox_point_time_scale_;
@@ -153,6 +154,7 @@ void PointCloudPreprocess::Process(const livox_ros_driver2::msg::CustomMsg::Shar
         cloud_full_[i].y = raw.y;
         cloud_full_[i].z = raw.z;
         cloud_full_[i].intensity = raw.reflectivity;
+        cloud_full_[i].tag = raw.tag;
 
         // [sensor-livox-custom-time]
         // CustomMsg 的 offset_time 是纳秒偏移；内部 time 保存相对扫描开始的毫秒。
