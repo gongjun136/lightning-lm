@@ -7,6 +7,7 @@
 #include <iterator>
 #include <limits>
 #include <sstream>
+#include <stdexcept>
 
 #include "common/debug_event.h"
 #include "core/localization/lidar_loc/lidar_loc.h"
@@ -21,6 +22,13 @@
 #include "utils/thread_scheduling.h"
 
 namespace lightning::loc {
+
+namespace {
+// 保持既有 LIO 帧时间换算，入队、处理水位和因果追踪都使用同一帧标识。
+std::uint64_t LidarFrameStamp(const sensor_msgs::msg::PointCloud2& cloud) {
+    return cloud.header.stamp.sec * 1e9 + cloud.header.stamp.nanosec;
+}
+}  // namespace
 
 // ！ 构造函数
 Localization::Localization(Options options) { options_ = options; }
@@ -114,6 +122,10 @@ bool Localization::Init(const std::string& yaml_path, const std::string& global_
         system && system["enable_lidar_odom_skip"] ? system["enable_lidar_odom_skip"].as<bool>() : false;
     options_.lidar_odom_skip_num_ =
         system && system["lidar_odom_skip_num"] ? system["lidar_odom_skip_num"].as<int>() : 1;
+    // 跳帧计数与 Livox 共用，启用时保持原先的预处理后计数、入队前筛选顺序。
+    defer_pointcloud_preprocess_ = options_.online_mode_ && threading::DualCoreTracking() &&
+                                   !options_.enable_lidar_odom_skip_;
+    lidar_preprocess_failures_ = 0;
     options_.loc_on_kf_ = yaml.GetValue<bool>("lidar_loc", "loc_on_kf");
     imu_static_hold_enabled_ =
         system && system["enable_imu_static_hold"]
@@ -196,6 +208,7 @@ bool Localization::Init(const std::string& yaml_path, const std::string& global_
     lidar_loc_proc_cloud_.SetName("激光定位");
     high_frequency_output_proc_.SetName("高频定位输出");
     high_frequency_output_proc_.SetMaxSize(1);
+    high_frequency_output_proc_.SetLatestInterval(options_.output_min_interval_);
     sensor_proc_.SetThreadInit([] {
         threading::ApplyOnlineThreadRole(threading::OnlineThreadRole::kSensor, "loc_sensor");
     });
@@ -317,32 +330,56 @@ void Localization::ProcessLidarMsg(const sensor_msgs::msg::PointCloud2::SharedPt
 }
 
 void Localization::ProcessLidarMsg(const sensor_msgs::msg::PointCloud2::SharedPtr cloud, int lidar_id) {
-    // 阶段 1：检查模块并串行进入输入处理。
+    HandlePointCloud2(cloud, lidar_id, false);
+}
+
+void Localization::HandlePointCloud2(const sensor_msgs::msg::PointCloud2::SharedPtr& cloud, int lidar_id,
+                                     bool from_sensor_queue) {
+    if (!cloud) return;
     const auto received_at = std::chrono::steady_clock::now();
     const bool profiling_enabled = profiling::ComputeProfilingEnabled();
     profiling::Stopwatch outer_profile_timer(profiling_enabled);
     std::shared_lock<std::shared_mutex> lifecycle_lock(lifecycle_mutex_);
-    const double timestamp = cloud
-                                 ? static_cast<double>(cloud->header.stamp.sec) +
-                                       static_cast<double>(cloud->header.stamp.nanosec) * 1e-9
-                                 : 0.0;
-    if (ShouldThrottleLidarInput(timestamp)) return;
-    UL input_lock(input_mutex_);
+    const double timestamp = static_cast<double>(cloud->header.stamp.sec) +
+                             static_cast<double>(cloud->header.stamp.nanosec) * 1e-9;
+    if (!from_sensor_queue && ShouldThrottleLidarInput(timestamp)) return;
     if (preprocess_ == nullptr || lidar_loc_ == nullptr || lio_ == nullptr || pgo_ == nullptr) {
         return;
     }
 
-    // 阶段 2：预处理并保留帧时间。
-    RememberPrimaryArrival(lidar_id, static_cast<std::uint64_t>(cloud->header.stamp.sec) * 1000000000ULL +
-                               cloud->header.stamp.nanosec, received_at);
-    // 串行模式
+    if (!from_sensor_queue) {
+        RememberPrimaryArrival(lidar_id, static_cast<std::uint64_t>(cloud->header.stamp.sec) * 1000000000ULL +
+                                   cloud->header.stamp.nanosec, received_at);
+        if (defer_pointcloud_preprocess_) {
+            // 回调不等待预处理锁。原始点云与 IMU 一起受原有队列容量和淘汰策略约束。
+            ObserveSensorEnqueued(static_cast<double>(LidarFrameStamp(*cloud)) * 1e-9);
+            sensor_proc_.AddMessage({nullptr, nullptr, lidar_id, false,
+                                     profiling_enabled ? std::chrono::steady_clock::now()
+                                                       : std::chrono::steady_clock::time_point{}, cloud});
+            return;
+        }
+    }
+
+    UL input_lock(input_mutex_);
     CloudPtr laser_cloud(new PointCloudType);
     profiling::Stopwatch preprocess_profile_timer(profiling_enabled);
-    preprocess_->Process(cloud, laser_cloud);
+    try {
+        preprocess_->Process(cloud, laser_cloud);
+    } catch (const std::runtime_error& error) {
+        if (!from_sensor_queue) throw;
+        // 缺少必要字段时 ROS 点云迭代器会抛异常，避免一帧异常终止整个传感器线程。
+        // 此时队列已交付消息，单独记录转换错误，避免将一次输入同时计为已处理和队列丢弃。
+        if (++lidar_preprocess_failures_ == 1 || lidar_preprocess_failures_ % 100 == 0) {
+            LOG(ERROR) << "event=LOC_LIDAR_PREPROCESS_FAILED 丢弃预处理失败的雷达帧 lidar_id="
+                       << lidar_id << " timestamp=" << std::setprecision(16) << timestamp
+                       << " failures_total=" << lidar_preprocess_failures_ << " detail=" << error.what();
+        }
+        return;
+    }
     const profiling::TimingSample preprocess_timing = preprocess_profile_timer.Stop();
-    laser_cloud->header.stamp = cloud->header.stamp.sec * 1e9 + cloud->header.stamp.nanosec;
+    laser_cloud->header.stamp = LidarFrameStamp(*cloud);
 
-    // 阶段 3：应用里程计跳帧策略。
+    // 应用里程计跳帧策略。
     bool process_lidar_odom = true;
     if (options_.enable_lidar_odom_skip_) {
         const int skip_num = options_.lidar_odom_skip_num_ > 0 ? options_.lidar_odom_skip_num_ : 1;
@@ -350,10 +387,10 @@ void Localization::ProcessLidarMsg(const sensor_msgs::msg::PointCloud2::SharedPt
         lidar_odom_skip_cnt_ = (lidar_odom_skip_cnt_ + 1) % skip_num;
     }
     if (!process_lidar_odom) return;
-    // 阶段 4：分派点云并记录耗时。
+    // 已在消费线程时直接调用 LIO，二次入队会使后续 IMU 越过当前点云。
     profiling::Stopwatch dispatch_profile_timer(profiling_enabled);
     // [localization-lidar-enqueue]
-    if (options_.online_mode_) {
+    if (options_.online_mode_ && !from_sensor_queue) {
         ObserveSensorEnqueued(static_cast<double>(laser_cloud->header.stamp) * 1e-9);
         sensor_proc_.AddMessage({nullptr, laser_cloud, lidar_id, false,
                                 profiling_enabled ? std::chrono::steady_clock::now()
@@ -374,6 +411,7 @@ void Localization::ProcessLidarMsg(const sensor_msgs::msg::PointCloud2::SharedPt
         if (summary) {
             LOG(INFO) << "COMPUTE_BENCH_SUMMARY module=lidar_input source=pointcloud2"
                       << " timestamp_s=" << timestamp << " lidar_id=" << lidar_id
+                      << " from_sensor_queue=" << from_sensor_queue
                       << " last_output_points=" << laser_cloud->size()
                       << ' ' << profiling::FormatTimingWindow(*summary)
                       << " sensor_queue_pending=" << sensor_proc_.PendingCount()
@@ -484,12 +522,15 @@ void Localization::ProcessSensorInput(const SensorInput& input) {
         }
     }
     // 阶段 2：分派 IMU 或点云。
-    const double timestamp = input.is_imu && input.imu
-                                 ? input.imu->timestamp
-                                 : (input.cloud ? static_cast<double>(input.cloud->header.stamp) * 1e-9 : 0.0);
+    const auto frame_stamp = input.raw_cloud ? LidarFrameStamp(*input.raw_cloud)
+                                             : (input.cloud ? input.cloud->header.stamp : 0);
+    const double timestamp = input.is_imu && input.imu ? input.imu->timestamp
+                                                       : static_cast<double>(frame_stamp) * 1e-9;
     // [localization-sensor-dispatch]
     if (input.is_imu) {
         ProcessIMUData(input.imu);
+    } else if (input.raw_cloud) {
+        HandlePointCloud2(input.raw_cloud, input.lidar_id, true);
     } else {
         LidarOdomProcCloud(input.cloud, input.lidar_id);
     }
@@ -505,7 +546,7 @@ void Localization::ProcessSensorInput(const SensorInput& input) {
             profiling::CausalEvent event;
             event.kind = "sensor_process"; event.source = input.is_imu ? "imu" : "lidar";
             event.stamp = timestamp;
-            event.frame_id = input.cloud ? input.cloud->header.stamp : 0;
+            event.frame_id = frame_stamp;
             event.duration_ms = elapsed.wall_ms; event.thread_cpu_ms = elapsed.thread_cpu_ms;
             event.queue_wait_ms = trace_queue_ms;
             profiling::RecordCausalEvent(event);
@@ -1510,6 +1551,12 @@ void Localization::Finish() {
     sensor_proc_.Quit();
     lidar_loc_proc_cloud_.Quit();
     high_frequency_output_proc_.Quit();
+    if (options_.output_min_interval_.count()) {
+        LOG(INFO) << "在线定位输出合并统计 interval_ms=" << options_.output_min_interval_.count()
+                  << " coalesced=" << high_frequency_output_proc_.CoalescedCount()
+                  << " queue_dropped=" << high_frequency_output_proc_.DroppedCount()
+                  << " processed=" << high_frequency_output_proc_.ProcessedCount();
+    }
     std::unique_lock<std::shared_mutex> lifecycle_lock(lifecycle_mutex_);
     if (lidar_loc_) lidar_loc_->Finish();
     if (ui_) {

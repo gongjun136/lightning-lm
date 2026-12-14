@@ -6,6 +6,8 @@
 #define ASYNC_MESSAGE_PROCESS_H
 
 #include <atomic>
+#include <chrono>
+#include <stdexcept>
 #include <condition_variable>
 #include <functional>
 #include <mutex>
@@ -47,6 +49,10 @@ class AsyncMessageProcess {
      * @see AddMessage(), PendingCount()
      */
     void SetMaxSize(size_t size) { max_size_ = size; }
+
+    // 仅用于单槽的最新结果队列。在 Start 前配置，零表示按原方式立即消费。
+    void SetLatestInterval(std::chrono::milliseconds interval) { latest_interval_ = interval; }
+    size_t CoalescedCount() const { return coalesced_count_.load(); }
 
     /**
      * @brief 重置运行计数并启动一个消费线程。
@@ -124,6 +130,10 @@ class AsyncMessageProcess {
      */
     void ProcLoop();
 
+    using Clock = std::chrono::steady_clock;
+    std::chrono::milliseconds latest_interval_{0};
+    Clock::time_point earliest_{};  // 与待发消息一同由 mutex_ 保护。
+    std::atomic<size_t> coalesced_count_{0};
     std::thread proc_;  ///< 执行消息处理回调的单个消费线程。
     mutable std::mutex mutex_;  ///< 保护队列、退出标志和跳帧状态。
     std::condition_variable cv_msg_;  ///< 在新消息或退出请求到达时唤醒消费线程。
@@ -166,6 +176,11 @@ template <typename T>
 void AsyncMessageProcess<T>::Start() {
     {
         UL lock(mutex_);
+        if (latest_interval_.count() < 0 || (latest_interval_.count() && max_size_ != 1)) {
+            throw std::invalid_argument("按时间合并仅适用于单槽队列，间隔不得为负");
+        }
+        earliest_ = Clock::time_point{};
+        coalesced_count_ = 0;
         exit_flag_ = false;
         update_flag_ = false;
         in_flight_count_ = 0;
@@ -185,6 +200,10 @@ void AsyncMessageProcess<T>::ProcLoop() {
         UL lock(mutex_);
         cv_msg_.wait(lock, [this]() { return update_flag_ || exit_flag_; });
         if (exit_flag_ && msg_buffer_.empty()) break;
+        // 等待期间释放锁。即使退出排空也不提前补发，不在没有新消息时重复上一帧。
+        if (latest_interval_.count() && Clock::now() < earliest_) {
+            cv_msg_.wait_until(lock, earliest_, [] { return false; });
+        }
         // [async-message-exit-condition]
 
         // 阶段 3：取出一条消息并解锁。
@@ -194,12 +213,18 @@ void AsyncMessageProcess<T>::ProcLoop() {
         // [async-message-execute-one]
         T msg = std::move(msg_buffer_.front());
         msg_buffer_.pop_front();
+        if (latest_interval_.count()) earliest_ = Clock::now() + latest_interval_;
         in_flight_count_ = 1;
         update_flag_ = !msg_buffer_.empty();
         lock.unlock();
 
         // 阶段 4：执行回调并更新统计。
         custom_func_(msg);
+        if (latest_interval_.count()) {
+            // 从回调完成时重新计时，慢发布恢复后也不会追赶旧周期。
+            UL done(mutex_);
+            earliest_ = Clock::now() + latest_interval_;
+        }
         in_flight_count_ = 0;
         ++processed_count_;
         // [async-message-execute-one]
@@ -226,6 +251,13 @@ void AsyncMessageProcess<T>::AddMessage(const T& msg) {
 
     // 阶段 2：入队并限制等待容量。
     // [async-message-capacity]
+    if (latest_interval_.count() && !msg_buffer_.empty() && Clock::now() < earliest_) {
+        // 到期前只替换槽内数据，避免按原始输入频率唤醒输出线程。
+        msg_buffer_.pop_back();
+        msg_buffer_.push_back(msg);
+        ++coalesced_count_;
+        return;
+    }
     msg_buffer_.push_back(msg);
     while (msg_buffer_.size() > max_size_) {
         LOG_EVERY_N(INFO, 100) << name_ << " exceeds largest size: " << max_size_;

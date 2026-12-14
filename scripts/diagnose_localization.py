@@ -508,10 +508,20 @@ def matching_thresholds(config):
 
 
 def record_runtime_protection(protections, key, line, row):
-    """Aggregate two protection markers without retaining an unbounded row list."""
+    """Aggregate protection markers without retaining an unbounded row list."""
     if key == 'stale_lidar_correction':
         title = '过期 LIO 校正被丢弃'
         evidence = {k: row[k] for k in ('age', 'hard_deadline') if k in row}
+    elif key == 'lidar_preprocess_failed':
+        title = '已接收的雷达帧预处理失败（抽样日志，累计值截至记录时）'
+        evidence = {}
+        for field, minimum in (('lidar_id', 0), ('failures_total', 1)):
+            value = number(row.get(field))
+            if value is not None and value.is_integer() and value >= minimum:
+                evidence[field] = int(value)
+        stamp = number(row.get('timestamp'))
+        if stamp is not None and stamp > 0:
+            evidence['timestamp'] = stamp
     else:
         title = '自适应雷达负载级别变化'
         evidence = {k: row[k] for k in ('processing_ms', 'latency_ms', 'tracking_healthy') if k in row}
@@ -599,6 +609,25 @@ def collect_input_timing(store, event):
         store['lost_by_topic'][topic] = max(store['lost_by_topic'].get(topic, 0), event['events_lost'])
 
 
+def record_trajectory_event(config, line, source):
+    """Keep cumulative queue loss separate from sampled disk error messages."""
+    line = line.partition(' detail=')[0]
+    final = has_event(line, 'LOC_TRAJECTORY_SAVED') and 'last_comm_seq=' in line
+    if final or has_event(line, 'LOC_TUM_QUEUE_OVERFLOW'):
+        row = fields(line)
+        if final:  # 旧的内部轨迹也用 LOC_TRAJECTORY_SAVED，但没有发布序号。
+            config['_trajectory_final'] = row
+        count = number(row.get('queue_overflow'))
+        if count is not None and count.is_integer() and count >= 0:
+            trajectory = config.setdefault('_trajectory', {})
+            if count > trajectory.get('queue_overflow', -1):
+                trajectory.update(queue_overflow=int(count), queue_overflow_source=source)
+    elif any_event(line, ('LOC_TUM_WRITE_FAILED', 'LOC_TUM_FLUSH_FAILED', 'LOC_TUM_CLOSE_FAILED')):
+        trajectory = config.setdefault('_trajectory', {})
+        trajectory['disk_error_log_count'] = trajectory.get('disk_error_log_count', 0) + 1
+        trajectory['last_disk_error_source'] = source
+
+
 def log_rows(path, budget, warnings, reference=None, context=None,
              protections=None, protection_window=None, input_timing=None):
     """Bounded tail, original byte offsets as evidence; does not slurp the log."""
@@ -620,11 +649,24 @@ def log_rows(path, budget, warnings, reference=None, context=None,
                     config.update(fields(line))
                 if 'LOCALIZATION_DIAGNOSTIC_BUILD' in line:
                     config['_build'] = fields(line)
+                if 'event=LOC_IMU_QOS ' in line and has_event(line, 'LOC_IMU_QOS'):
+                    qos = fields(line)
+                    depth = qos.get('depth')
+                    if (qos.get('reliability') in ('reliable', 'best_effort') and
+                            isinstance(depth, float) and depth.is_integer() and depth > 0):
+                        config['_imu_qos'] = dict(reliability=qos['reliability'], depth=int(depth))
+                if 'event=LOC_OUTPUT_SCHEDULE ' in line and has_event(line, 'LOC_OUTPUT_SCHEDULE'):
+                    schedule = fields(line)
+                    values = [schedule.get(k) for k in ('pose_min_ms', 'safety_min_ms')]
+                    if (all(isinstance(v, float) and v.is_integer() and v > 0 for v in values)
+                            and schedule.get('safety_rearm') == 'after_publish'):
+                        config['_output_schedule'] = dict(pose_min_ms=int(values[0]), safety_min_ms=int(values[1]),
+                                                         safety_rearm='after_publish')
                 if 'event=LOC_DUAL_CORE ' in line:
                     config['_tracking_affinity'] = dict(re.findall(r'([A-Za-z_]\w*)=([^\s,]+)', line))
                 if 'event=LOC_MAP_CONSISTENCY_CONFIG ' in line:
                     config['_map_overlap_policy'] = dict(re.findall(r'([A-Za-z_]\w*)=([^\s,]+)', line))
-                if 'event=LOC_TUM_RECORDING ' in line:
+                if 'event=LOC_TUM_RECORDING ' in line and has_event(line, 'LOC_TUM_RECORDING'):
                     config['_trajectory'] = fields(line)
                 if 'event=LIO_POINT_BUDGET_CONFIG ' in line:
                     config['_lio_point_budget_policy'] = fields(line)
@@ -638,8 +680,8 @@ def log_rows(path, budget, warnings, reference=None, context=None,
                 offset = f.tell()
                 line = f.readline(min(128 * 1024, size - offset)).decode(errors='replace')
                 modern = 'SAFETY_DIAGNOSTIC' in line
-                if 'event=LOC_TRAJECTORY_SAVED ' in line and 'last_comm_seq=' in line:
-                    config['_trajectory_final'] = fields(line)
+                if 'event=LOC_TRAJECTORY_SAVED ' in line or 'event=LOC_TUM_' in line:
+                    record_trajectory_event(config, line, f'{path}:byte={offset}')
                 timing = input_timing is not None and 'INPUT_TIMING ' in line
                 protection_key = None
                 if protections is not None:
@@ -647,12 +689,15 @@ def log_rows(path, budget, warnings, reference=None, context=None,
                         protection_key = 'stale_lidar_correction'
                     elif has_event(line, 'LIO_ADAPTIVE_LOAD_CHANGED'):
                         protection_key = 'adaptive_lidar_load_step'
+                    elif has_event(line, 'LOC_LIDAR_PREPROCESS_FAILED'):
+                        protection_key = 'lidar_preprocess_failed'
                 contextual = context is not None and (
                     any_event(line, CONTEXT_EVENTS) or
                     any(marker in line for marker in ('GLOBAL_RELOCALIZATION[', 'SOLID_KISS_REJECT')))
                 if not modern and 'SAFETY_TIME_SYNC_SHADOW' not in line and not contextual and not protection_key and not timing:
                     continue
-                row = fields(line)
+                # 预处理异常的第三方 detail 正文不参与机器字段解析。
+                row = fields(line.partition(' detail=')[0] if protection_key == 'lidar_preprocess_failed' else line)
                 if not modern:
                     row['raw_runstate'] = row.get('published_runstate')
                 match = re.match(r'\w(\d{4})\s+([\d:.]+)', line)
@@ -1807,6 +1852,8 @@ def analyze(path, process, selection, warnings, log_mb=32, bag_mb=128):
                         last_event_sequence={}, event_sequence_gaps={})
     logdata, logged_limits = log_rows(log, int(log_mb * MIB), warnings, reference, context,
                                       protections, protection_window, input_timing)
+    if '_imu_qos' in logged_limits:
+        input_timing['imu_qos'] = logged_limits['_imu_qos']
     input_timing['status'] = 'available' if input_timing['observed_records'] else 'unavailable'
     input_timing['limitation'] = '观察点为本进程订阅回调；源时间缺口不等于已证实硬件停发，单调时钟不跨进程比较，墙钟事件时间按排出延迟估算。'
     if input_timing['lost_by_topic'] or input_timing['truncated_events'] or input_timing['event_sequence_gaps']:
@@ -1966,6 +2013,7 @@ def analyze(path, process, selection, warnings, log_mb=32, bag_mb=128):
                 match_snapshots=snapshots,
                 static_hold=static_hold_report(context),
                 relocalization_acceptance=relocalization_acceptance_report(context),
+                output_schedule=dict(logged_limits.get('_output_schedule', {})),
                 lio_point_budget_policy=dict(logged_limits.get('_lio_point_budget_policy', {})),
                 overlap_observations=overlap_observation_report(logged_limits.get('_map_overlap_policy', {}), context, run, process),
                 tracking_affinity=logged_limits.get('_tracking_affinity', {}),
@@ -2025,13 +2073,26 @@ def render(report, color=False, all_events=False):
                   '  定位方向: ' + finding['advice']]
     if report.get('upstream_lidar'):
         lines += render_driver_diagnosis(report['upstream_lidar'])
+    if report.get('output_schedule'):
+        schedule = report['output_schedule']
+        lines.append(f"位姿配置的最小发布间隔为 {schedule['pose_min_ms']} ms，"
+                     f"Safety 发布完成后重新计时 {schedule['safety_min_ms']} ms。实际间隔需检查发布记录。")
     timing = report.get('input_timing', {})
+    if 'imu_qos' in timing:
+        qos = timing['imu_qos']
+        lines.append(f"IMU 订阅 QoS 为 {qos['reliability']}，队列深度为 {qos['depth']}。")
     trajectory = report.get('trajectory_recording', {})
     if trajectory.get('sample_policy') == 'all_pose_vel':
         lines.append('后轴 TUM: 逐条记录 pose_vel 发布位姿，保留 ROS 头精确时间；周期缓冲刷新，不等于下游实收。')
-        if trajectory.get('final'):
-            final = trajectory['final']
-            lines.append(f'  收尾写入数={final.get("count")}，最后发布序号={final.get("last_comm_seq")}，写入错误={final.get("write_errors")}。')
+    if trajectory.get('final'):
+        final = trajectory['final']
+        lines.append(f'后轴 TUM 收尾写入数={final.get("count")}，最后发布序号={final.get("last_comm_seq")}，写入错误={final.get("write_errors")}。')
+    if trajectory.get('queue_overflow'):
+        lines.append(f'后轴 TUM 队列溢出，累计未记录 {trajectory["queue_overflow"]} 条位姿，收尾时计入写入错误。'
+                     f'证据见 {trajectory["queue_overflow_source"]}')
+    if trajectory.get('disk_error_log_count'):
+        lines.append(f'后轴 TUM 在检查范围内有 {trajectory["disk_error_log_count"]} 条写盘错误日志，日志条数不能推算丢失位姿数。'
+                     f'最近证据见 {trajectory["last_disk_error_source"]}')
     if timing.get('status') == 'available':
         lines.append('上游输入时序: 已记录源时间戳间隔和回调到达间隔（不计入 Safety 故障次数）')
         lines.append('  分类累计: ' + json.dumps(timing['counts'], ensure_ascii=False))

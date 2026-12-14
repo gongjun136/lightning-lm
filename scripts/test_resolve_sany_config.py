@@ -47,6 +47,8 @@ class SanyConfigTest(unittest.TestCase):
                         self.assertEqual(result["system"]["wheel_speed_scale_mps_per_rpm"],
                                          expected_scale[vin])
                         if mode == "localization":
+                            self.assertEqual(result["system"]["imu_qos"], {"reliability": "reliable", "depth": 256})
+                            self.assertEqual(result["system"]["lidar_qos"], {"reliability": "reliable", "depth": 16})
                             load = multi["adaptive_load"]
                             self.assertEqual(load["cloud_publish_min_lidars"], count)
                             self.assertEqual(load["tracking_min_lidars"], 1)

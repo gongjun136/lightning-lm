@@ -15,6 +15,7 @@
 #include <string>
 #include <thread>
 
+#include "core/system/imu_qos.h"
 #include "livox_ros_driver2/msg/custom_msg.hpp"
 #include "wrapper/bag_io.h"
 
@@ -31,7 +32,8 @@ class OnlineBagPlayer {
         bag_ = std::make_unique<RosbagIO>(bag_path);
         node_ = std::make_shared<rclcpp::Node>("lightning_online_bag_player");
         const YAML::Node root = YAML::LoadFile(config_path);
-        const auto imu_qos = rclcpp::SensorDataQoS().keep_last(1000);
+        const auto imu_qos = LoadImuQoS(root);
+        if (!imu_qos) return false;
         const YAML::Node lidar_qos_config = root["system"] ? root["system"]["lidar_qos"] : YAML::Node();
         const size_t lidar_qos_depth =
             lidar_qos_config && lidar_qos_config["depth"]
@@ -57,7 +59,7 @@ class OnlineBagPlayer {
         }
 
         const std::string imu_topic = root["common"]["imu_topic"].as<std::string>();
-        imu_pub_ = node_->create_publisher<sensor_msgs::msg::Imu>(imu_topic, imu_qos);
+        imu_pub_ = node_->create_publisher<sensor_msgs::msg::Imu>(imu_topic, *imu_qos);
         bag_->AddRosImuHandle(imu_topic, [this](const sensor_msgs::msg::Imu::SharedPtr msg) {
             imu_pub_->publish(*msg);
             return rclcpp::ok();
@@ -152,7 +154,7 @@ class OnlineBagPlayer {
 
     void Run() {
         // Allow the executor to spin once before the first sensor message.
-        std::this_thread::sleep_for(std::chrono::seconds(1));
+        if (!rclcpp::sleep_for(std::chrono::seconds(1)) || !rclcpp::ok()) return;
         bag_->GoRealtime(playback_rate_);
     }
 

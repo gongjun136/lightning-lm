@@ -147,5 +147,48 @@ int main() {
         std::cerr << "external admission drops were not counted" << std::endl;
         return 1;
     }
+    // 限频队列只保留最新结果。慢回调之后不能追赶补发，退出仍需按间隔排空。
+    using Clock = std::chrono::steady_clock;
+    lightning::sys::AsyncMessageProcess<int> paced;
+    paced.SetLatestInterval(20ms);
+    bool refused = false;
+    try {
+        paced.Start();
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    if (!refused) { paced.Quit(); return 1; }
+    paced.SetMaxSize(1);
+    std::vector<int> values;
+    std::vector<Clock::time_point> begins, ends;
+    paced.SetProcFunc([&](int x) {
+        begins.push_back(Clock::now());
+        values.push_back(x);
+        if (x == 1) {
+            // 模拟处理过程中又有两个待发结果，最后一次替换不能唤醒第二个处理线程。
+            paced.AddMessage(2);
+            paced.AddMessage(3);
+            std::this_thread::sleep_for(25ms);
+        }
+        ends.push_back(Clock::now());
+    });
+    paced.Start();
+    paced.AddMessage(1);
+    const auto timeout = Clock::now() + 2s;
+    while (!paced.ProcessedCount() && Clock::now() < timeout) std::this_thread::sleep_for(1ms);
+    paced.Quit();
+    if (values != std::vector<int>{1, 3} || begins[1] - ends[0] < 20ms ||
+        paced.CoalescedCount() != 1 || paced.ProcessedCount() != 2 || paced.DroppedCount() != 0) {
+        std::cerr << "限频合并、间隔或计数错误" << std::endl;
+        return 1;
+    }
+    paced.Start();
+    paced.AddMessage(4);
+    std::this_thread::sleep_for(55ms);
+    paced.Quit();
+    if (values != std::vector<int>{1, 3, 4} || paced.CoalescedCount() != 0 || paced.ProcessedCount() != 1) {
+        std::cerr << "限频队列空闲时重复发送或重启后计数未清零" << std::endl;
+        return 1;
+    }
     return 0;
 }

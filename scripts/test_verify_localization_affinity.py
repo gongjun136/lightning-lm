@@ -64,6 +64,27 @@ class AffinityTest(unittest.TestCase):
         self.thread(2, "loc_output", "11", 6)
         self.assertFalse(self.check(dual_core=True, ndt_threads=2))
 
+    def test_sensor_executor_and_tum_writer(self):
+        self.thread(1, "loc_sensor", "10")
+        self.thread(2, "loc_output", "11")
+        self.thread(3, "loc_executor", "11")
+        self.thread(4, "loc_match", "11", 5)
+        self.thread(5, "loc_ndt_worker", "10", 5)
+        mode = dict(dual_core=True, sensor_executor=True, ndt_threads=2)
+        self.assertFalse(self.check(**mode))
+        self.thread(6, "loc_rx", "11")
+        self.assertFalse(self.check(**mode))
+        self.thread(6, "loc_rx", "10", 5)
+        self.assertFalse(self.check(**mode))
+        self.thread(6, "loc_rx", "10")
+        self.assertTrue(self.check(**mode))
+        self.thread(7, "loc_tum_writer", "11", 0)
+        self.assertFalse(self.check(**mode))
+        self.thread(7, "loc_tum_writer", "11", 10)
+        self.assertTrue(self.check(**mode))
+        self.thread(7, "loc_tum_writer", "10", 10)
+        self.assertFalse(self.check(**mode))
+
     def test_worker(self):
         self.effective.write_text("0-9")
         self.thread(10, "loc_reloc", "0-9")

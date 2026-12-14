@@ -11,6 +11,7 @@
 #include <optional>
 #include <stdexcept>
 #include <thread>
+#include <rclcpp/utilities.hpp>
 #include <rosbag2_cpp/reader.hpp>
 #include <rosbag2_cpp/readers/sequential_reader.hpp>
 
@@ -84,7 +85,9 @@ void RosbagIO::GoRealtime(double playback_rate) {
             first_wall_time = std::chrono::steady_clock::now();
         }
         const auto elapsed_ns = static_cast<int64_t>((msg->time_stamp - *first_bag_time) / playback_rate);
-        std::this_thread::sleep_until(first_wall_time + std::chrono::nanoseconds(elapsed_ns));
+        const auto remaining = first_wall_time + std::chrono::nanoseconds(elapsed_ns) -
+                               std::chrono::steady_clock::now();
+        if (!rclcpp::ok() || (remaining.count() > 0 && !rclcpp::sleep_for(remaining))) return;
 
         // 阶段 4：派发消息并检查退出。
         const auto iter = process_func_.find(msg->topic_name);

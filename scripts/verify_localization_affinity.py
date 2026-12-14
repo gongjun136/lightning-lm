@@ -23,7 +23,7 @@ def effective_cpuset(proc, cgroup_root):
     raise ValueError("缺少 cgroup v2 记录")
 
 
-def verify(pid, require_isolation=False, dual_core=False, worker=False, *, ndt_threads=None,
+def verify(pid, require_isolation=False, dual_core=False, worker=False, *, ndt_threads=None, sensor_executor=False,
            proc_root=Path("/proc"), cgroup_root=Path("/sys/fs/cgroup"),
            isolation_file=Path("/sys/devices/system/cpu/isolated")):
     expected = {"loc_sensor": {10}, "loc_output": {11}, "loc_executor": {11}}
@@ -38,6 +38,8 @@ def verify(pid, require_isolation=False, dual_core=False, worker=False, *, ndt_t
     elif dual_core:
         background = {10, 11}
         expected.update(loc_match={11})
+        if sensor_executor:
+            expected.update(loc_rx={10})
         if ndt_threads == 2:
             expected.update(loc_ndt_worker={10})
     if dual_core or worker:
@@ -53,6 +55,10 @@ def verify(pid, require_isolation=False, dual_core=False, worker=False, *, ndt_t
         except FileNotFoundError:
             continue
         name = status["Name"].strip()
+        if dual_core and name == "loc_rx":
+            expected[name] = {10}
+        if dual_core and name == "loc_tum_writer":
+            expected[name] = {11}
         if dual_core and name == "loc_ndt_worker":
             if ndt_threads == 1:
                 errors.append("单线程模式发现额外 NDT 辅助线程")
@@ -65,6 +71,8 @@ def verify(pid, require_isolation=False, dual_core=False, worker=False, *, ndt_t
                 # /proc/<tid>/stat 的第 19 列为 nice，线程名中可能包含空格。
                 nice = int((task / "stat").read_text().rsplit(")", 1)[1].split()[16])
                 priority[name] = nice
+                if name == "loc_tum_writer" and nice < 10:
+                    errors.append(f"TID {task.name} {name} nice 小于 10")
                 if name in ("loc_match", "loc_ndt_worker") and nice < 5:
                     errors.append(f"TID {task.name} {name} nice 小于 5")
             except (OSError, ValueError, IndexError):
@@ -78,7 +86,7 @@ def verify(pid, require_isolation=False, dual_core=False, worker=False, *, ndt_t
         threads.append(dict(tid=int(task.name), name=name, cpus=sorted(allowed), valid=valid))
     for name in expected.keys() - found:
         errors.append(f"missing critical role: {name}")
-    for matcher, critical in (("loc_ndt_worker", "loc_sensor"), ("loc_match", "loc_output"),
+    for matcher, critical in (("loc_ndt_worker", "loc_rx"), ("loc_ndt_worker", "loc_sensor"), ("loc_match", "loc_output"),
                               ("loc_match", "loc_executor")):
         if matcher in priority and critical in priority and priority[matcher] <= priority[critical]:
             errors.append(f"{matcher} 的 nice 应高于 {critical}，使匹配调度优先级更低")
@@ -95,12 +103,16 @@ if __name__ == "__main__":
     parser.add_argument("pid", type=int)
     parser.add_argument("--require-isolation", action="store_true")
     parser.add_argument("--ndt-threads", type=int, choices=[1, 2], help="检查实际 NDT 线程数")
+    parser.add_argument("--sensor-executor", action="store_true", help="要求双核多雷达接收线程独立运行在 CPU 10")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dual-core", action="store_true", help="检查双核跟踪进程及所有线程")
     mode.add_argument("--worker", action="store_true", help="检查独立重定位进程及所有线程")
     args = parser.parse_args()
     if args.ndt_threads is not None and not args.dual_core:
         parser.error("--ndt-threads 需同时指定 --dual-core")
-    result = verify(args.pid, args.require_isolation, args.dual_core, args.worker, ndt_threads=args.ndt_threads)
+    if args.sensor_executor and not args.dual_core:
+        parser.error("--sensor-executor 需同时指定 --dual-core")
+    result = verify(args.pid, args.require_isolation, args.dual_core, args.worker,
+                    ndt_threads=args.ndt_threads, sensor_executor=args.sensor_executor)
     print(json.dumps(result, indent=2))
     raise SystemExit(0 if result["passed"] else 1)

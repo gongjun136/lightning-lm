@@ -92,6 +92,7 @@ class Localization {
     struct Options {
         Options() {}
 
+        std::chrono::milliseconds output_min_interval_{0};  ///< 仅限制在线输出线程，传感器与 PGO 不降频。
         bool online_mode_ = false;  ///< true 启动异步处理队列，false 在调用线程同步处理。
         bool with_ui_ = false;      ///< 是否创建 Pangolin 窗口；Init() 从 system.with_ui 读取。
 
@@ -145,15 +146,10 @@ class Localization {
      */
     void ProcessLidarMsg(const sensor_msgs::msg::PointCloud2::SharedPtr laser_msg);
     /**
-     * @brief 预处理指定雷达的标准点云，并送入 LIO 数据处理链。
-     * @details 先更新过载监测并做点过滤，再应用里程计跳帧策略；在线模式入队，离线模式直接处理。
-     * @par 主要流程
-     * 以下阶段与函数体中的“阶段 N”使用相同名称，按实际执行顺序阅读；早退分支不会经过后续阶段。
-     * 1. <b>检查模块并串行进入输入处理</b>：记录到达时间和过载状态，锁定共享预处理器并检查模块是否就绪。
-     * 2. <b>预处理并保留帧时间</b>：登记主雷达到达时间，转换标准点云并保留消息时间戳。
-     * 3. <b>应用里程计跳帧策略</b>：在预处理之后推进跳帧计数；被跳过的帧不再入队。
-     * 4. <b>分派点云并记录耗时</b>：在线加入统一传感器队列，离线释放输入锁后直接处理，再汇总本次耗时。
-     * @param laser_msg 非空点云消息，保留传感器时间戳用于后续同步。
+     * @brief 登记指定雷达的接收时刻与过载状态，按输入顺序交付点云。
+     * @details 在线双核且未启用里程计跳帧时，原始消息与 IMU 共用有界队列，消费线程预处理后直接交给 LIO。
+     * 其余路径先在调用线程预处理并应用里程计跳帧策略，再在线入队或同步处理。
+     * @param laser_msg 非空点云消息，保留传感器时间戳用于后续同步。提交后调用者不得修改。
      * @param lidar_id 与多雷达配置对应的传感器 ID。
      * @see ProcessSensorInput(), LidarOdomProcCloud()
      */
@@ -327,14 +323,20 @@ class Localization {
 
     std::shared_ptr<LidarLoc> lidar_loc_;  ///< 地图匹配、跟踪与全局重定位模块。
 
-    /// @brief 统一传感器队列的单条输入，使用 is_imu 区分 IMU 与预处理点云。
+    bool defer_pointcloud_preprocess_ = false;  ///< 仅在线双核且关闭里程计跳帧时由传感器线程转换标准点云。
+    std::uint64_t lidar_preprocess_failures_ = 0;  ///< 传感器线程累计的转换失败次数，已出队的帧不再计为队列丢弃。
+    /// @brief 统一传感器队列的单条输入，点云只保留原始消息或预处理结果中的一种。
     struct SensorInput {
         IMUPtr imu;  ///< IMU 输入载荷，在 is_imu 为 true 时使用。
-        CloudPtr cloud;  ///< 点云输入载荷，在 is_imu 为 false 时使用。
+        CloudPtr cloud;  ///< 已在调用线程完成预处理的点云。
         int lidar_id = 0;  ///< 该输入对应的雷达配置 ID。
         bool is_imu = false;  ///< 区分统一传感器队列中的 IMU 与点云消息。
         std::chrono::steady_clock::time_point enqueued_at{};  ///< 启用计算剖析时记录的单调时钟入队时刻；默认值表示未测量排队耗时。
+        sensor_msgs::msg::PointCloud2::SharedPtr raw_cloud{};  ///< 由队列持有至消费或容量淘汰。
     };
+    /// @brief 只在接收入口登记到达时刻和入队，队列中的原始点云完成转换后直接进入 LIO。
+    void HandlePointCloud2(const sensor_msgs::msg::PointCloud2::SharedPtr& cloud, int lidar_id,
+                           bool from_sensor_queue);
     /**
      * @brief 处理传感器队列交付的一条输入，分派到 IMU 或 LIO 点云处理并更新完成进度。
      * @details Init() 将本函数注册给 sensor_proc_；在线消费线程出队后调用，同步入口绕过此分派。

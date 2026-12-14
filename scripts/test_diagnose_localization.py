@@ -182,6 +182,37 @@ class DiagnosisTest(unittest.TestCase):
         self.assertEqual(report['trajectory_recording']['final']['last_comm_seq'], 3982)
         self.assertIn('最后发布序号=3982', d.render(report))
 
+    def test_trajectory_overflow_is_cumulative_and_visible_before_shutdown(self):
+        self.log.write_text(
+            'E1028 12:00:01.000000 42] event=LOC_TUM_QUEUE_OVERFLOW 队列已满 queue_overflow=3\n'
+            'E1028 12:00:02.000000 42] event=LOC_TUM_QUEUE_OVERFLOW 队列已满 queue_overflow=7\n'
+            'E1028 12:00:03.000000 42] event=LOC_TUM_WRITE_FAILED 位姿追加失败 stamp=2.000000007\n'
+            'E1028 12:00:04.000000 42] event=LOC_TUM_FLUSH_FAILED 刷新失败 path=/tmp/a\n'
+            'E1028 12:00:05.000000 42] event=LOC_OTHER detail=event=LOC_TUM_QUEUE_OVERFLOW queue_overflow=99\n'
+            'I1028 12:00:06.000000 42] event=LOC_TRAJECTORY_SAVED 内部轨迹 count=50\n', encoding='utf-8')
+        report = d.analyze(self.run, None, '指定路径', [])
+        recording = report['trajectory_recording']
+        self.assertEqual(recording['final'], {})
+        self.assertEqual(recording['queue_overflow'], 7)
+        self.assertEqual(recording['disk_error_log_count'], 2)
+        self.assertIn('累计未记录 7 条位姿', d.render(report))
+        self.assertIn('2 条写盘错误日志', d.render(report))
+        self.assertFalse(report['has_safety_evidence'])
+
+    def test_trajectory_final_includes_overflow_without_a_startup_marker(self):
+        self.log.write_text(
+            'E1028 12:00:01.000000 42] event=LOC_TUM_CLOSE_FAILED 关闭失败 path=/tmp/a\n'
+            'I1028 12:00:02.000000 42] event=LOC_TRAJECTORY_SAVED 轨迹已保存 count=39 条后轴发布位姿 '
+            'path=/tmp/a, write_errors=3 last_comm_seq=41 queue_overflow=2\n', encoding='utf-8')
+        report = d.analyze(self.run, None, '指定路径', [])
+        recording = report['trajectory_recording']
+        self.assertEqual(recording['queue_overflow'], 2)
+        self.assertEqual(recording['disk_error_log_count'], 1)
+        for key, expected in dict(count=39, write_errors=3, last_comm_seq=41, queue_overflow=2).items():
+            self.assertEqual(recording['final'][key], expected)
+        self.assertIn('收尾写入数=39', d.render(report))
+        self.assertIn('写入错误=3', d.render(report))
+
     def test_motion_unknown_advisory_is_visible_without_a_safety_fault(self):
         for imu_age in (.15, .151, .208):
             with self.subTest(imu_age=imu_age):

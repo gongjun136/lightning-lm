@@ -189,6 +189,12 @@ if(BUILD_TESTING)
     target_link_libraries(world_pcd_export_test ${PCL_LIBRARIES})
     add_test(NAME world_pcd_export_test COMMAND $<TARGET_FILE:world_pcd_export_test>)
 
+    add_executable(imu_qos_test test/imu_qos_test.cc)
+    ament_target_dependencies(imu_qos_test rclcpp)
+    target_link_libraries(imu_qos_test yaml-cpp glog)
+    add_test(NAME imu_qos_test COMMAND $<TARGET_FILE:imu_qos_test>
+        ${PROJECT_SOURCE_DIR}/config/sany/localization.yaml)
+
     add_executable(sany_wheel_speed_wire_test test/sany_wheel_speed_wire_test.cc)
     ament_target_dependencies(sany_wheel_speed_wire_test rclcpp geosun_msgs)
     add_test(NAME sany_wheel_speed_wire_test COMMAND $<TARGET_FILE:sany_wheel_speed_wire_test>)
@@ -222,6 +228,9 @@ if(BUILD_TESTING)
 
     add_executable(sany_localization_output_test test/sany_localization_output_test.cc)
     target_link_libraries(sany_localization_output_test ${PROJECT_NAME}.libs ${third_party_libs})
+
+    add_executable(published_tum_writer_test test/published_tum_writer_test.cc)
+    target_link_libraries(published_tum_writer_test ${PROJECT_NAME}.libs ${third_party_libs})
 
     add_executable(pointcloud_preprocess_test test/pointcloud_preprocess_test.cc)
     target_link_libraries(pointcloud_preprocess_test ${PROJECT_NAME}.libs ${third_party_libs})
@@ -291,6 +300,7 @@ if(BUILD_TESTING)
     add_test(NAME multi_lidar_fusion_test COMMAND $<TARGET_FILE:multi_lidar_fusion_test>)
     add_test(NAME rear_axle_pose_test COMMAND $<TARGET_FILE:rear_axle_pose_test>)
     add_test(NAME sany_localization_output_test COMMAND $<TARGET_FILE:sany_localization_output_test>)
+    add_test(NAME published_tum_writer_test COMMAND $<TARGET_FILE:published_tum_writer_test>)
     add_test(NAME pointcloud_preprocess_test COMMAND $<TARGET_FILE:pointcloud_preprocess_test>)
     add_test(NAME voxel_bundle_adjustment_test COMMAND $<TARGET_FILE:voxel_bundle_adjustment_test>)
     add_test(NAME btc_loop_detector_test COMMAND $<TARGET_FILE:btc_loop_detector_test>)

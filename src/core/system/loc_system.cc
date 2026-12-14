@@ -3,6 +3,8 @@
 //
 
 #include "core/system/loc_system.h"
+#include "core/system/imu_qos.h"
+#include "core/system/published_tum_writer.h"
 #include "common/imu_body_velocity.h"
 #include "common/sany_wheel_speed_wire.h"
 #include "diagnostic_build_info.h"
@@ -11,12 +13,14 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -80,10 +84,8 @@ functional_safety::HeartbeatConfig LoadHeartbeatConfig(rclcpp::Node& node) {
 
 }  // namespace
 
-LocSystem::LocSystem(LocSystem::Options options) : options_(options) {
-    /// handle ctrl-c
-    signal(SIGINT, lightning::debug::SigHandle);
-}
+// 保留 rclcpp::init 安装的异步信号处理，两个执行器通过同一上下文退出。
+LocSystem::LocSystem(LocSystem::Options options) : options_(options) {}
 
 LocSystem::~LocSystem() {
     Finish();
@@ -106,6 +108,9 @@ bool LocSystem::Init(const std::string &yaml_path, const std::string &map_path_o
     // [loc-system-init-online-object]
     loc::Localization::Options opt;
     opt.online_mode_ = true;
+    next_pose_publish_ = next_tf_publish_ = {};
+    // 显式调试时保留内部高频轨迹，仅在 ROS 发布前限频。正常运行直接合并待发结果。
+    if (!options_.record_internal_high_frequency_trajectory) opt.output_min_interval_ = kMinPoseInterval;
     loc_ = std::make_shared<loc::Localization>(opt);
     // [loc-system-init-online-object]
 
@@ -382,8 +387,12 @@ bool LocSystem::Init(const std::string &yaml_path, const std::string &map_path_o
                 if (msg->role == i) radar_dtc_state_->Observe(*msg);
             });
     }
+    constexpr auto safety_interval = std::chrono::milliseconds(20);
+    LOG(INFO) << "event=LOC_OUTPUT_SCHEDULE 定位输出最小间隔 pose_min_ms="
+              << kMinPoseInterval.count() << " safety_min_ms=" << safety_interval.count()
+              << " safety_rearm=after_publish";
     dtc_timer_ = node_->create_wall_timer(std::chrono::milliseconds(100), [this]() { UpdateDtcHeartbeat(); });
-    safety_timer_ = node_->create_wall_timer(std::chrono::milliseconds(20), [this]() {
+    safety_timer_ = node_->create_wall_timer(safety_interval, [this]() {
         PublishSafety();
         const auto snapshot = EvaluateLocalizationDtc();
         bool changed = false;
@@ -399,7 +408,13 @@ bool LocSystem::Init(const std::string &yaml_path, const std::string &map_path_o
     cloud_topic_ = yaml.GetValue<std::string>("common", "lidar_topic");
     livox_topic_ = yaml.GetValue<std::string>("common", "livox_lidar_topic");
 
-    const auto imu_qos = rclcpp::SensorDataQoS();
+    const auto imu_qos = LoadImuQoS(root);
+    if (!imu_qos) return false;
+    const auto& imu_profile = imu_qos->get_rmw_qos_profile();
+    LOG(INFO) << "event=LOC_IMU_QOS IMU 输入 QoS reliability="
+              << (imu_profile.reliability == RMW_QOS_POLICY_RELIABILITY_RELIABLE ? "reliable" : "best_effort")
+              << ", depth=" << imu_profile.depth;
+
     const YAML::Node lidar_qos_config = root["system"] ? root["system"]["lidar_qos"] : YAML::Node();
     const size_t lidar_qos_depth =
         lidar_qos_config && lidar_qos_config["depth"]
@@ -426,7 +441,13 @@ bool LocSystem::Init(const std::string &yaml_path, const std::string &map_path_o
     LOG(INFO) << "event=LOC_LIDAR_QOS 雷达输入 QoS reliability=" << lidar_qos_reliability
               << ", depth=" << lidar_qos_depth;
 
-    auto subscribe_imu = [this, &imu_qos](const std::string& topic) {
+    rclcpp::SubscriptionOptions sensor_options;
+    if (threading::DualCoreTracking() && loc_->IsMultiLidarEnabled()) {
+        // 传感器之间仍然串行。禁止节点默认执行器自动收取此组，以免重复调度。
+        sensor_group_ = node_->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive, false);
+        sensor_options.callback_group = sensor_group_;
+    }
+    auto subscribe_imu = [this, &imu_qos, &sensor_options](const std::string& topic) {
         const int capture_id = incident_recorder_ ? incident_recorder_->Register<sensor_msgs::msg::Imu>(
             topic, diagnostics::IncidentRecorder::Kind::kImu) : -1;
         {
@@ -434,7 +455,7 @@ bool LocSystem::Init(const std::string &yaml_path, const std::string &map_path_o
             imu_input_stats_.topic = topic;
         }
         imu_sub_ = node_->create_subscription<sensor_msgs::msg::Imu>(
-            topic, imu_qos, [this, capture_id](sensor_msgs::msg::Imu::SharedPtr msg) {
+            topic, *imu_qos, [this, capture_id](sensor_msgs::msg::Imu::SharedPtr msg) {
             const auto arrived = std::chrono::steady_clock::now();
             if (incident_recorder_) incident_recorder_->Capture(capture_id, msg,
                 sizeof(*msg) + msg->header.frame_id.capacity(), CaptureStamp(msg->header.stamp));
@@ -445,7 +466,7 @@ bool LocSystem::Init(const std::string &yaml_path, const std::string &map_path_o
             imu->angular_velocity = Vec3d(msg->angular_velocity.x, msg->angular_velocity.y, msg->angular_velocity.z);
 
             ProcessIMU(imu, arrived);
-        });
+        }, sensor_options);
     };
 
     // 多雷达模式只订阅主雷达 IMU，并为各点云回调保留对应雷达 ID。
@@ -468,9 +489,14 @@ bool LocSystem::Init(const std::string &yaml_path, const std::string &map_path_o
                         cloud->width > 0 && cloud->height > 0 && !cloud->data.empty(), arrived, node_->now().seconds());
                     if (incident_recorder_) incident_recorder_->Capture(capture_id, cloud,
                         CloudCaptureBytes(*cloud), CaptureStamp(cloud->header.stamp));
-                    Timer::Evaluate([&]() { ProcessLidar(cloud, id, arrived); }, "Proc Lidar",
-                                    !profiling::ReduceNonessentialOverhead());
-                }));
+                    if (sensor_group_) {
+                        // 双核接收只做输入检查和入队，不从回调线程改写全局耗时记录。
+                        ProcessLidar(cloud, id, arrived);
+                    } else {
+                        Timer::Evaluate([&]() { ProcessLidar(cloud, id, arrived); }, "Proc Lidar",
+                                        !profiling::ReduceNonessentialOverhead());
+                    }
+                }, sensor_options));
         }
         LOG(INFO) << "event=LOC_INPUT_SUBSCRIBED 在线定位已订阅，雷达话题数量=" << cloud_subs_.size()
                   << "，主 IMU 话题=" << primary->imu_topic;
@@ -544,7 +570,7 @@ bool LocSystem::Init(const std::string &yaml_path, const std::string &map_path_o
                                     << (sample.has_comm_header ? "comm_header+Header+x+y" : "Header+x+y")
                                     << ", stamp=" << std::setprecision(16) << sample.stamp;
                 ObserveWheelSpeedInput(sample.stamp, sample.rpm, sample.torque, arrived);
-            });
+            }, sensor_options);
         LOG(INFO) << "event=LOC_CAN_ENABLED 已启用轮速观测 topic=" << wheel_speed_topic_
                   << ", scale=" << std::setprecision(16)
                   << wheel_speed_scale_mps_per_rpm_ << " m/s/rpm";
@@ -598,8 +624,10 @@ bool LocSystem::Init(const std::string &yaml_path, const std::string &map_path_o
         tf_broadcaster_ = std::make_shared<tf2_ros::TransformBroadcaster>(node_, tf_qos);
         loc_->SetTFCallback([this](const geometry_msgs::msg::TransformStamped &pose) {
             if (!publication_gate_.MapOutputsEnabled(ToSec(pose.header.stamp))) return;
+            if (std::chrono::steady_clock::now() < next_tf_publish_) return;
             tf_broadcaster_->sendTransform(
                 sany_output::TransformTfForOutput(pose, fixed_map_transform_));
+            next_tf_publish_ = std::chrono::steady_clock::now() + kMinPoseInterval;
         });
     }
     // [loc-system-init-live-result]
@@ -696,10 +724,37 @@ void LocSystem::ProcessLidar(const livox_ros_driver2::msg::CustomMsg::SharedPtr 
 }
 
 void LocSystem::Spin() {
-    if (node_ != nullptr) {
-        threading::ApplyOnlineThreadRole(threading::OnlineThreadRole::kExecutor, "loc_executor");
-        spin(node_);
+    if (!node_) return;
+    threading::ApplyOnlineThreadRole(threading::OnlineThreadRole::kExecutor, "loc_executor");
+    if (!sensor_group_) {
+        rclcpp::spin(node_);
+        return;
     }
+
+    rclcpp::executors::SingleThreadedExecutor sensors, control;
+    sensors.add_callback_group(sensor_group_, node_->get_node_base_interface());
+    control.add_node(node_);
+    // 任一执行器异常时关闭共同的 ROS 上下文，唤醒另一个执行器。
+    // 在 Finish() 排空算法队列和销毁记录器之前，确保所有输入回调均已返回。
+    std::exception_ptr sensor_error;
+    std::thread receiver([&] {
+        try {
+            threading::ApplyOnlineThreadRole(threading::OnlineThreadRole::kSensor, "loc_rx");
+            sensors.spin();
+        } catch (...) {
+            sensor_error = std::current_exception();
+            rclcpp::shutdown();
+        }
+    });
+    try {
+        control.spin();
+    } catch (...) {
+        rclcpp::shutdown();
+        receiver.join();
+        throw;
+    }
+    receiver.join();
+    if (sensor_error) std::rethrow_exception(sensor_error);
 }
 
 void LocSystem::Finish() {
@@ -747,10 +802,6 @@ bool LocSystem::StartPublishedTrajectoryTum(const std::string& path) {
         return false;
     }
     published_tum_path_ = path;
-    last_published_tum_timestamp_ = 0.0;
-    published_tum_pose_count_ = 0;
-    published_tum_write_error_count_ = 0;
-    published_tum_last_flush_ = std::chrono::steady_clock::now();
     published_tum_stream_ << "# timestamp tx ty tz qx qy qz qw\n";
     published_tum_stream_.flush();
     if (!published_tum_stream_) {
@@ -758,50 +809,42 @@ bool LocSystem::StartPublishedTrajectoryTum(const std::string& path) {
         published_tum_stream_.close();
         return false;
     }
+    try {
+        published_tum_writer_ = std::make_unique<sany_output::PublishedTumWriter>(published_tum_stream_, path);
+    } catch (const std::exception& error) {
+        LOG(ERROR) << "event=LOC_TUM_INIT_FAILED 后轴发布轨迹 TUM 写线程启动失败 path=" << path
+                   << " detail=" << error.what();
+        published_tum_stream_.close();
+        return false;
+    }
     LOG(INFO) << "event=LOC_TUM_RECORDING 正在记录后轴发布位姿 path=" << path
-              << " sample_policy=all_pose_vel flush_interval_sec=1 buffer_bytes=" << published_tum_buffer_.size();
+              << " sample_policy=all_pose_vel flush_interval_sec=1 buffer_bytes=" << published_tum_buffer_.size()
+              << " queue_capacity=" << sany_output::PublishedTumWriter::kCapacity;
     return true;
 }
 
 void LocSystem::RecordPublishedPoseTum(const geometry_msgs::msg::PoseStamped& pose) {
     std::lock_guard<std::mutex> lock(published_tum_mutex_);
-    if (!published_tum_stream_.is_open()) return;
-    if (!sany_output::WriteTumPoseLine(
-            published_tum_stream_, pose, last_published_tum_timestamp_, true)) {
-        ++published_tum_write_error_count_;
-        LOG_EVERY_N(ERROR, 100)
-            << "event=LOC_TUM_WRITE_FAILED 后轴发布轨迹 TUM 位姿追加失败 stamp="
-            << std::setprecision(16) << ToSec(pose.header.stamp);
-        return;
-    }
-    // 每条已发布位姿都写入缓冲；不在高频发布线程逐帧刷新文件。
-    const auto now = std::chrono::steady_clock::now();
-    if (now - published_tum_last_flush_ >= std::chrono::seconds(1)) {
-        published_tum_stream_.flush();
-        published_tum_last_flush_ = now;
-    }
-    if (!published_tum_stream_) {
-        ++published_tum_write_error_count_;
-        LOG(ERROR) << "event=LOC_TUM_FLUSH_FAILED 后轴发布轨迹 TUM 刷新失败 path="
-                   << published_tum_path_;
-        return;
-    }
-    ++published_tum_pose_count_;
+    if (published_tum_writer_) published_tum_writer_->Enqueue(pose);
 }
 
 void LocSystem::ClosePublishedTrajectoryTum() {
     std::lock_guard<std::mutex> lock(published_tum_mutex_);
-    if (!published_tum_stream_.is_open()) return;
-    published_tum_stream_.flush();
-    if (!published_tum_stream_) {
-        ++published_tum_write_error_count_;
-        LOG(ERROR) << "event=LOC_TUM_FLUSH_FAILED 后轴发布轨迹 TUM 收尾刷新失败 path=" << published_tum_path_;
-    }
+    if (!published_tum_writer_) return;
+    auto stats = published_tum_writer_->Stop();
+    published_tum_writer_.reset();
+    // 写入及刷新失败已由后台统计，单独检查关闭文件时的错误。
+    published_tum_stream_.clear();
     published_tum_stream_.close();
-    LOG(INFO) << "event=LOC_TRAJECTORY_SAVED 轨迹已保存 count=" << published_tum_pose_count_
+    if (!published_tum_stream_) {
+        ++stats.write_errors;
+        LOG(ERROR) << "event=LOC_TUM_CLOSE_FAILED 后轴发布轨迹 TUM 关闭失败 path=" << published_tum_path_;
+    }
+    LOG(INFO) << "event=LOC_TRAJECTORY_SAVED 轨迹已保存 count=" << stats.count
               << " 条后轴发布位姿 path=" << published_tum_path_
-              << ", write_errors=" << published_tum_write_error_count_
-              << " last_comm_seq=" << pose_vel_comm_seq_.load(std::memory_order_relaxed);
+              << ", write_errors=" << stats.write_errors + stats.queue_overflow
+              << " last_comm_seq=" << pose_vel_comm_seq_.load(std::memory_order_relaxed)
+              << " queue_overflow=" << stats.queue_overflow;
 }
 
 bool LocSystem::SaveTrajectoryTum(const std::string& path) const {
@@ -895,6 +938,8 @@ void LocSystem::PublishLocalizationResult(const loc::LocalizationResult& result)
         }
     }
     if (!pose_pub_ && !vehicle_pose_pub_) return;
+    // 两路业务位姿共享频率上限；序号、心跳、DTC 和轨迹只对应实际发布。
+    if (std::chrono::steady_clock::now() < next_pose_publish_) return;
 
     profiling::Stopwatch pose_transform_timer(profiling_enabled);
     // [output-rear-pose-boundary]
@@ -963,6 +1008,7 @@ void LocSystem::PublishLocalizationResult(const loc::LocalizationResult& result)
             heartbeat_->SetState(functional_safety::NodeState::kRunning);
         }
     }
+    next_pose_publish_ = std::chrono::steady_clock::now() + kMinPoseInterval;
     const auto ros_publish_timing = ros_publish_timer.Stop();
 
     // 阶段 5：记录审计与耗时。
@@ -1120,16 +1166,15 @@ void LocSystem::PublishHealthStatus() {
     LogInputTiming();
     // 阶段 1：采集输入统计。
     if (!node_ || !telemetry_ || !fault_status_pub_ || !loc_status_pub_ || !pipeline_diagnostics_pub_) return;
-    std::lock_guard<std::mutex> publish_lock(pose_publish_mutex_);
     const builtin_interfaces::msg::Time stamp = node_->now();
 
     lightning::msg::PipelineDiagnostics diagnostics;
     diagnostics.header.stamp = stamp;
     diagnostics.header.frame_id = map_frame_;
-    const auto now = std::chrono::steady_clock::now();
     double latest_input_sensor_stamp = 0.0;
     {
         std::lock_guard<std::mutex> lock(input_stats_mutex_);
+        const auto now = std::chrono::steady_clock::now();
         for (const auto& [lidar_id, stats] : lidar_input_stats_) {
             diagnostics.lidar_ids.push_back(lidar_id);
             diagnostics.lidar_topics.push_back(stats.topic);
@@ -1171,7 +1216,10 @@ void LocSystem::PublishHealthStatus() {
         }
     }
     // 阶段 2：发布健康状态并更新工作状态。
-    const bool lidar_match_stale = publication_gate_.LidarMatchStale(latest_input_sensor_stamp);
+    // 只在位姿锁内取得同一时刻的门控快照。诊断发布、归档和运行统计都在解锁后执行。
+    std::unique_lock<std::mutex> publish_lock(pose_publish_mutex_);
+    const auto sampled_at = sany_output::LocalizationPublicationGate::Clock::now();
+    const bool lidar_match_stale = publication_gate_.LidarMatchStale(latest_input_sensor_stamp, sampled_at);
     telemetry_->ObserveLocalizationStale(lidar_match_stale);
     auto fault_status = telemetry_->MakeFaultStatus(stamp);
     fault_status.comm_header.source_id = heartbeat_->NodeId();
@@ -1180,12 +1228,16 @@ void LocSystem::PublishHealthStatus() {
     fault_status.comm_header.stamp_us =
         functional_safety::HeartbeatPublisher::UnixMicrosecondsNow();
     const auto localization_status = telemetry_->MakeLocalizationStatus(stamp);
-    fault_status_pub_->publish(fault_status);
-    loc_status_pub_->publish(localization_status);
-    if (incident_recorder_) {
-        incident_recorder_->Capture(incident_fault_, std::make_shared<lightning::msg::FaultStatus>(fault_status), sizeof(fault_status) + 4096);
-        incident_recorder_->Capture(incident_status_, std::make_shared<lightning::msg::LocalizationStatus>(localization_status), sizeof(localization_status) + 4096);
-    }
+    const bool map_outputs_enabled = publication_gate_.MapOutputsEnabled(latest_input_sensor_stamp, sampled_at);
+    const bool pose_enabled = publication_gate_.PoseOutputsEnabled(latest_input_sensor_stamp, sampled_at);
+    diagnostics.consecutive_lost_frames = publication_gate_.ConsecutiveLostFrames();
+    diagnostics.lidar_match_age_sec =
+        publication_gate_.LidarMatchAgeSec(latest_input_sensor_stamp);
+    diagnostics.last_lidar_match_stamp = publication_gate_.LastLidarMatchStamp();
+    diagnostics.last_valid_lidar_match_stamp =
+        publication_gate_.LastValidLidarMatchStamp();
+    diagnostics.last_localization_stamp = last_localization_stamp_.load();
+    diagnostics.last_posres_stamp = last_published_pose_stamp_.load();
     // Running here reflects nonzero completed work, not a fresh DTC PASS.
     // [dtc-heartbeat-state-from-work]
     if (heartbeat_->WorkSequence() == 0) {
@@ -1194,6 +1246,14 @@ void LocSystem::PublishHealthStatus() {
         heartbeat_->SetState(functional_safety::NodeState::kRunning);
     }
     // [dtc-heartbeat-state-from-work]
+    publish_lock.unlock();
+
+    fault_status_pub_->publish(fault_status);
+    loc_status_pub_->publish(localization_status);
+    if (incident_recorder_) {
+        incident_recorder_->Capture(incident_fault_, std::make_shared<lightning::msg::FaultStatus>(fault_status), sizeof(fault_status) + 4096);
+        incident_recorder_->Capture(incident_status_, std::make_shared<lightning::msg::LocalizationStatus>(localization_status), sizeof(localization_status) + 4096);
+    }
     // 阶段 3：汇总队列和定位状态。
     const auto runtime = loc_->GetRuntimeStats();
     diagnostics.sensor_queue_pending = runtime.sensor_queue_pending;
@@ -1223,10 +1283,7 @@ void LocSystem::PublishHealthStatus() {
     diagnostics.last_relocalization_score = runtime.last_relocalization_score;
     diagnostics.last_relocalization_search_time_ms = runtime.last_relocalization_search_time_ms;
     diagnostics.last_relocalization_reason = runtime.last_relocalization_reason;
-    diagnostics.consecutive_lost_frames = publication_gate_.ConsecutiveLostFrames();
     // 阶段 4：报告地图输出门控变化。
-    const bool map_outputs_enabled =
-        publication_gate_.MapOutputsEnabled(latest_input_sensor_stamp);
     const bool localization_lost =
         fault_status.level == lightning::msg::FaultStatus::LEVEL_P0;
     debug_event::ReportState(
@@ -1250,28 +1307,21 @@ void LocSystem::PublishHealthStatus() {
         if (lidar_match_stale) {
             LOG(WARNING) << "event=LOC_OUTPUT_STOPPED 激光匹配超时，停止定位位姿和地图输出 "
                          << "lidar_match_age_sec="
-                         << publication_gate_.LidarMatchAgeSec(latest_input_sensor_stamp)
+                         << diagnostics.lidar_match_age_sec
                          << ", consecutive_lost_frames="
-                         << publication_gate_.ConsecutiveLostFrames();
+                         << diagnostics.consecutive_lost_frames;
         } else {
             LOG(ERROR) << "event=LOC_OUTPUT_DISABLED 定位结果被拒绝，禁用定位位姿和地图输出 "
                        << "consecutive_lost_frames="
-                       << publication_gate_.ConsecutiveLostFrames();
+                       << diagnostics.consecutive_lost_frames;
         }
     }
     diagnostics.map_outputs_enabled = map_outputs_enabled;
     diagnostics.lidar_match_stale = lidar_match_stale;
-    diagnostics.lidar_match_age_sec =
-        publication_gate_.LidarMatchAgeSec(latest_input_sensor_stamp);
-    diagnostics.last_lidar_match_stamp = publication_gate_.LastLidarMatchStamp();
-    diagnostics.last_valid_lidar_match_stamp =
-        publication_gate_.LastValidLidarMatchStamp();
-    diagnostics.last_localization_stamp = last_localization_stamp_.load();
-    diagnostics.last_posres_stamp = last_published_pose_stamp_.load();
     LOG_EVERY_N(INFO, 10) << "LOCALIZATION_HEALTH"
                         << " status=" << static_cast<int>(localization_status.status)
                         << " fault_level=" << static_cast<int>(fault_status.level)
-                        << " pose_enabled=" << publication_gate_.PoseOutputsEnabled(latest_input_sensor_stamp)
+                        << " pose_enabled=" << pose_enabled
                         << " lost_frames=" << diagnostics.consecutive_lost_frames
                         << " stale=" << lidar_match_stale
                         << " match_age_sec=" << diagnostics.lidar_match_age_sec
@@ -1509,6 +1559,9 @@ void LocSystem::PublishSafety() {
         incident_recorder_->Capture(incident_safety_, std::make_shared<geosun_msgs::msg::Safety>(msg), sizeof(msg) + 256);
     }
     safety_pub_->publish(msg);
+    // 仍在每次定时器回调中执行完整检测和发布。从本次实际发布完成起计下一周期，
+    // 避免回调晚到时按旧时间表紧接着再发一条。该定时器与自身回调互斥。
+    safety_timer_->reset();
     // [dtc-safety-output-switches]
     // Always retain the pre-override decision, even with both reporting and
     // optional time-sync shadow logging disabled. Log every observed cause
@@ -1692,10 +1745,11 @@ void LocSystem::LogInputTiming(bool force) {
     std::vector<Entry> entries;
     {
         std::lock_guard<std::mutex> lock(input_stats_mutex_);
+        const auto sampled_at = Monitor::Clock::now();
         auto collect = [&](const char* stream, InputTopicStats& stats) {
             if (stats.topic.empty()) return;
             // 正常退出只排空已有证据，不把停止订阅后的收尾时间制造成新断流。
-            if (!force) stats.timing.Poll(now);
+            if (!force) stats.timing.Poll(sampled_at);
             Monitor::Record record;
             while (stats.timing.Pop(record)) entries.push_back({stream, stats.topic, record});
             if (summary) entries.push_back({stream, stats.topic, stats.timing.Summary()});
@@ -1704,7 +1758,7 @@ void LocSystem::LogInputTiming(bool force) {
         collect("imu", imu_input_stats_);
         if (wheel_speed_observation_enabled_) collect("can", wheel_speed_input_stats_);
     }
-    const double emitted = std::chrono::duration<double>(now.time_since_epoch()).count();
+    const double emitted = std::chrono::duration<double>(Monitor::Clock::now().time_since_epoch()).count();
     for (const auto& entry : entries) {
         const auto& r = entry.record;
         // 英文字段为稳定机器接口；正文保持中文，输出移出传感器回调和输入锁。

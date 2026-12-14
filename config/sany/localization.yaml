@@ -189,6 +189,9 @@ system:
   lidar_qos:
     reliability: reliable
     depth: 16
+  imu_qos:
+    reliability: reliable
+    depth: 256
   online_lidar_input_max_timestamp_lag_sec: 0.0
 backend:
   mode: ba_btc_hba

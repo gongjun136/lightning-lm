@@ -46,6 +46,10 @@
 
 namespace lightning {
 
+namespace sany_output {
+class PublishedTumWriter;
+}
+
 namespace loc {
 class Localization;
 }
@@ -185,8 +189,8 @@ class LocSystem {
     bool SaveHighFrequencyTrajectoryTum(const std::string& path) const;
     /**
      * @brief 打开 TUM 文件，在运行中记录实际发布到 /localization/pose_vel 的后轴位姿。
-     * @details 创建父目录并截断目标文件；每条实际发布位姿均写入缓冲，周期及退出时刷新。
-     * @return 文件与表头初始化成功返回 true；路径、目录或文件操作失败返回 false。
+     * @details 创建父目录并截断目标文件；实际发布位姿按序入队，后台定期刷盘，正常退出时排空并刷新。
+     * @return 文件与写线程初始化成功返回 true，任一步失败返回 false。
      * @see PublishLocalizationResult(), Finish()
      */
     bool StartPublishedTrajectoryTum(const std::string& path);
@@ -282,6 +286,7 @@ class LocSystem {
 
     /// 实时模式下的ros2 node, subscribers
     rclcpp::Node::SharedPtr node_;
+    rclcpp::CallbackGroup::SharedPtr sensor_group_;  ///< 双核模式单独串行接收，生命周期覆盖整个 Spin。
     std::shared_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_ = nullptr;  ///< 发布算法位姿对应 TF 的广播器。
 
     std::string imu_topic_;    ///< 单雷达配置使用的 IMU 输入话题。
@@ -303,15 +308,12 @@ class LocSystem {
     mutable std::mutex trajectory_mutex_;  ///< 保护高频与全局校正两组轨迹状态。
     std::vector<NavState> localization_states_;  ///< 高频定位状态轨迹，供 SaveHighFrequencyTrajectoryTum() 导出。
     std::vector<NavState> global_localization_states_;  ///< 全局校正状态轨迹，供 SaveTrajectoryTum() 导出。
-    mutable std::mutex published_tum_mutex_;  ///< 保护已发布 TUM 文件流、时间戳与写入统计。
-    std::ofstream published_tum_stream_;  ///< 记录实际发布的后轴位姿的 TUM 文件流。
+    std::mutex published_tum_mutex_;  ///< 保护 TUM 写线程的启动、入队与关闭。
     std::array<char, 64 * 1024> published_tum_buffer_{};
-    std::chrono::steady_clock::time_point published_tum_last_flush_;
+    std::ofstream published_tum_stream_;  ///< 后台写入的后轴位姿 TUM 文件流。
+    std::unique_ptr<sany_output::PublishedTumWriter> published_tum_writer_;
     std::chrono::steady_clock::time_point input_timing_last_log_, input_timing_last_summary_;
     std::string published_tum_path_;  ///< 已发布位姿 TUM 轨迹文件的输出路径。
-    double last_published_tum_timestamp_ = 0.0;  ///< TUM 写入门控使用的上一条位姿时间戳（s）。
-    std::uint64_t published_tum_pose_count_ = 0;  ///< 成功写入已发布 TUM 轨迹的位姿数。
-    std::uint64_t published_tum_write_error_count_ = 0;  ///< TUM 记录位姿时的失败次数。
     bool finished_ = false;  ///< 标记 Finish() 已完成，避免重复收尾。
     mutable std::mutex input_stats_mutex_;  ///< 保护传感器接收统计及最近 CAN 观测值。
     MaximumLagTimestampGate lidar_input_timestamp_gate_;  ///< 跨雷达共享的时间戳门控，拒绝无效或滞后超限的输入。
@@ -324,6 +326,8 @@ class LocSystem {
     std::atomic<double> last_localization_stamp_{0.0};  ///< 最近通过输出时间戳检查的定位结果时间（s）。
     std::atomic<double> last_published_pose_stamp_{0.0};  ///< 最近实际发布的 pose_vel 时间戳（s）。
     std::atomic<std::uint64_t> cloud_publish_suppressed_count_{0};  ///< 因输入完整性要求而抑制点云发布的帧数。
+    static constexpr std::chrono::milliseconds kMinPoseInterval{20};
+    std::chrono::steady_clock::time_point next_pose_publish_{}, next_tf_publish_{};
     std::mutex pose_publish_mutex_;  ///< 串行保护位姿时间戳检查和业务消息发布。
     std::mutex initial_pose_request_mutex_;  ///< 串行外部重定位请求；不在算法调用期间持发布锁。
     MonotonicTimestampGate pose_timestamp_gate_;  ///< 保证 pose_vel 业务输出时间戳严格递增。

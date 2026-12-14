@@ -1,5 +1,8 @@
 #include "core/localization/localization.h"
+#include "core/localization/lidar_loc/lidar_loc.h"
+#include "core/localization/pose_graph/pgo.h"
 
+#include <sensor_msgs/point_cloud2_iterator.hpp>
 #include <chrono>
 #include <cmath>
 #include <future>
@@ -11,6 +14,73 @@ namespace lightning::loc {
 
 class LocalizationLockingTestPeer {
    public:
+    static bool CheckDeferredPointCloud() {
+        using namespace std::chrono_literals;
+        using sensor_msgs::msg::PointCloud2;
+        using sensor_msgs::msg::PointField;
+        Localization::Options options;
+        options.online_mode_ = true;
+        Localization loc(options);
+        loc.defer_pointcloud_preprocess_ = true;
+        loc.preprocess_ = std::make_shared<PointCloudPreprocess>();
+        loc.lio_ = std::make_shared<LaserMapping>();
+        loc.lidar_loc_ = std::make_shared<LidarLoc>();
+        loc.pgo_ = std::make_shared<PGO>();
+
+        // 暂停消费，固定容量淘汰和原始消息存活的检查时刻。
+        std::promise<void> resume;
+        std::vector<int> order;
+        loc.sensor_proc_.SetMaxSize(3);
+        loc.sensor_proc_.SetThreadInit([gate = resume.get_future().share()] { gate.wait(); });
+        loc.sensor_proc_.SetProcFunc([&](const Localization::SensorInput& input) {
+            order.push_back(input.is_imu ? -1 : (input.raw_cloud ? input.lidar_id : -2));
+            loc.ProcessSensorInput(input);
+        });
+        auto good = std::make_shared<PointCloud2>();
+        good->header.stamp.sec = 13;
+        good->header.stamp.nanosec = 250000000;
+        sensor_msgs::PointCloud2Modifier modifier(*good);
+        modifier.setPointCloud2Fields(7, "x", 1, PointField::FLOAT32, "y", 1, PointField::FLOAT32,
+                                      "z", 1, PointField::FLOAT32, "intensity", 1, PointField::FLOAT32,
+                                      "tag", 1, PointField::UINT8, "line", 1, PointField::UINT8,
+                                      "timestamp", 1, PointField::FLOAT64);
+        modifier.resize(1);
+        *sensor_msgs::PointCloud2Iterator<float>(*good, "x") = 1.0F;
+        auto stale = std::make_shared<PointCloud2>(*good);
+        stale->header.stamp.sec = 10;
+        auto malformed = std::make_shared<PointCloud2>(*good);
+        malformed->header.stamp.sec = 12;
+        malformed->fields.pop_back();
+        std::weak_ptr<PointCloud2> evicted = stale, retained = good;
+
+        // 模拟传感器线程正在转换上一帧。回调仍须完成入队，不得等待 input_mutex_。
+        std::unique_lock<std::mutex> preprocessing(loc.input_mutex_);
+        loc.sensor_proc_.Start();
+        auto callback = std::async(std::launch::async, [&] {
+            loc.ProcessLidarMsg(stale, 1);
+            loc.ProcessIMUMsg(std::make_shared<IMU>());
+            loc.ProcessLidarMsg(malformed, 2);
+            loc.ProcessLidarMsg(good, 0);
+        });
+        const bool unblocked = callback.wait_for(2s) == std::future_status::ready;
+        preprocessing.unlock();
+        callback.wait();
+        stale.reset();
+        good.reset();
+        const auto pending = loc.GetRuntimeStats();
+        const bool queued = evicted.expired() && !retained.expired() && pending.sensor_queue_pending == 3 &&
+                            pending.sensor_queue_dropped == 1 && pending.latest_enqueued_sensor_stamp == 13.25 &&
+                            pending.latest_processed_sensor_stamp == 0.0 &&
+                            loc.primary_arrivals_.count(13250000000ULL) == 1;
+        resume.set_value();
+        loc.Finish();
+        const auto done = loc.GetRuntimeStats();
+        return unblocked && queued && retained.expired() && order == std::vector<int>{-1, 2, 0} &&
+               done.sensor_queue_pending == 0 && done.sensor_queue_processed == 3 &&
+               done.sensor_queue_dropped == 1 && loc.lidar_preprocess_failures_ == 1 &&
+               done.latest_processed_sensor_stamp == 13.25;
+    }
+
     static std::shared_lock<std::shared_mutex> LockLifecycleReader(Localization& localization) {
         return std::shared_lock<std::shared_mutex>(localization.lifecycle_mutex_);
     }
@@ -351,6 +421,11 @@ int main() {
     using namespace std::chrono_literals;
     using lightning::loc::Localization;
     using lightning::loc::LocalizationLockingTestPeer;
+
+    if (!LocalizationLockingTestPeer::CheckDeferredPointCloud()) {
+        std::cerr << "双核原始点云的非阻塞接收、顺序、淘汰或排空检查失败" << std::endl;
+        return 1;
+    }
 
     // An external relocalization must drain an in-flight map callback before
     // resetting its seed/PGO; otherwise that older GOOD can undo the reset.

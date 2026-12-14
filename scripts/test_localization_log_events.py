@@ -11,6 +11,74 @@ from localization_log_events import any_event, has_event, LEGACY_EVENTS
 
 
 class LocalizedLogTests(unittest.TestCase):
+    def test_output_schedule_is_configuration_not_evidence_of_delivery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'runtime.log'
+            event = 'event=LOC_OUTPUT_SCHEDULE pose_min_ms=20 safety_min_ms=20 safety_rearm=after_publish'
+            for invalid in (event.replace('SCHEDULE', 'SCHEDULE_OTHER'),
+                            event.replace('ms=20', 'ms=-20'), event.split(' safety_rearm')[0]):
+                path.write_text(invalid + '\n', encoding='utf-8')
+                self.assertNotIn('_output_schedule', d.log_rows(path, d.MIB, [])[1])
+            path.write_text(event + '\n', encoding='utf-8')
+            rows, config = d.log_rows(path, d.MIB, [])
+            self.assertFalse(rows)
+            self.assertEqual(config['_output_schedule'], dict(pose_min_ms=20, safety_min_ms=20,
+                                                              safety_rearm='after_publish'))
+
+
+    def test_imu_qos_is_not_inferred_from_lidar_or_incomplete_logs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'runtime.log'
+            lidar = 'event=LOC_LIDAR_QOS 雷达输入 QoS reliability=reliable, depth=16\n'
+            for suffix in ('', 'event=LOC_IMU_QOS reliability=reliable, depth=-1',
+                           'event=LOC_IMU_QOS_EXTRA reliability=best_effort, depth=5'):
+                path.write_text(lidar + suffix, encoding='utf-8')
+                self.assertNotIn('_imu_qos', d.log_rows(path, d.MIB, [])[1])
+            for policy, depth in (('reliable', 256), ('best_effort', 5)):
+                path.write_text(f'event=LOC_IMU_QOS IMU 输入 QoS reliability={policy}, depth={depth}\n' + lidar,
+                                encoding='utf-8')
+                self.assertEqual(d.log_rows(path, d.MIB, [])[1]['_imu_qos'], dict(reliability=policy, depth=depth))
+
+    def test_lidar_preprocess_rejection_is_sampled_and_separate_from_queue_and_safety(self):
+        code = 'LOC_LIDAR_PREPROCESS_FAILED'
+        body = f'event={code} 丢弃预处理失败的雷达帧'
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'runtime.log'
+            path.write_text(
+                'I1031 12:00:00.000000 42] SAFETY_DIAGNOSTIC raw_runstate=0 published_runstate=0\n'
+                f'E1031 12:00:00.010000 42] {body} lidar_id=0 timestamp=11.1 failures_total=1 detail=bad field\n'
+                f'E1031 12:00:00.020000 42] {body} lidar_id=2 timestamp=11.2 failures_total=100 detail=bad timestamp=9\n'
+                f'E1031 12:00:00.030000 42] event={code}_EXTRA lidar_id=3 failures_total=101\n',
+                encoding='utf-8')
+            context, protections = [], {}
+            rows, _ = d.log_rows(path, d.MIB, [], context=context, protections=protections)
+        self.assertEqual([row['raw_runstate'] for row in rows], [0])
+        self.assertEqual(len(context), 2)
+        self.assertTrue(all(has_event(item['text'], code) for item in context))
+        self.assertEqual(set(protections), {'lidar_preprocess_failed'})
+        clue = protections['lidar_preprocess_failed']
+        self.assertEqual(clue['count'], 2)
+        self.assertEqual(clue['evidence'], dict(lidar_id=2, timestamp=11.2, failures_total=100))
+        self.assertIn('detail=bad timestamp=9', clue['text'])
+
+    def test_execution_error_kept_as_context_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'runtime.log'
+            path.write_text('E1031 12:00:00.010000 42] event=LOC_EXECUTION_FAILED 在线定位事件循环异常\n',
+                            encoding='utf-8')
+            context = []
+            rows, _ = d.log_rows(path, d.MIB, [], context=context)
+            self.assertFalse(rows)
+            self.assertEqual(len(context), 1)
+            self.assertTrue(has_event(context[0]['text'], 'LOC_EXECUTION_FAILED'))
+
+    def test_invalid_lidar_preprocess_fields_do_not_become_numeric_evidence(self):
+        protections = {}
+        d.record_runtime_protection(protections, 'lidar_preprocess_failed',
+            'event=LOC_LIDAR_PREPROCESS_FAILED 预处理失败',
+            dict(_time='t', _source='fixture', lidar_id=-1, timestamp='nan', failures_total=1.5))
+        self.assertEqual(protections['lidar_preprocess_failed']['evidence'], {})
+
     def test_every_legacy_event_and_arbitrary_chinese_prose(self):
         for code, markers in LEGACY_EVENTS.items():
             with self.subTest(code=code):

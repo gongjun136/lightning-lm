@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <exception>
 #include <memory>
 #include <filesystem>
 #include <stdexcept>
@@ -214,23 +215,44 @@ int main(int argc, char** argv) {
     // 阶段 5：启动回放与事件循环。
     std::shared_ptr<OnlineBagPlayer> bag_player;
     std::thread bag_thread;
+    std::exception_ptr bag_error;
     if (!FLAGS_bag.empty()) {
         bag_player = std::make_shared<OnlineBagPlayer>();
         if (!bag_player->Init(FLAGS_config, FLAGS_bag, FLAGS_playback_rate)) {
             LOG(ERROR) << "event=LOC_BAG_PLAYER_INIT_FAILED 内嵌在线数据回放器初始化失败";
             return -1;
         }
-        bag_thread = std::thread([bag_player]() {
-            bag_player->Run();
-            std::this_thread::sleep_for(std::chrono::seconds(std::max(0, FLAGS_post_wait_seconds)));
+        bag_thread = std::thread([bag_player, &bag_error]() {
+            try {
+                bag_player->Run();
+                if (rclcpp::ok()) rclcpp::sleep_for(std::chrono::seconds(std::max(0, FLAGS_post_wait_seconds)));
+            } catch (...) {
+                bag_error = std::current_exception();
+            }
             rclcpp::shutdown();
         });
     }
     // [online-loc-spin-finish]
-    loc.Spin();
+    std::exception_ptr spin_error;
+    try {
+        loc.Spin();
+    } catch (...) {
+        spin_error = std::current_exception();
+        rclcpp::shutdown();
+    }
     // 阶段 6：等待线程并结束运行。
     if (bag_thread.joinable()) bag_thread.join();
     loc.Finish();
+    if (spin_error || bag_error) {
+        try {
+            std::rethrow_exception(spin_error ? spin_error : bag_error);
+        } catch (const std::exception& e) {
+            LOG(ERROR) << "event=LOC_EXECUTION_FAILED 在线定位事件循环或回放异常 detail=" << e.what();
+        } catch (...) {
+            LOG(ERROR) << "event=LOC_EXECUTION_FAILED 在线定位事件循环或回放发生未知异常";
+        }
+        return 1;
+    }
     // [online-loc-spin-finish]
     // 这里未检查轨迹导出的返回值，正常退出不能作为轨迹保存成功的判据。
     if (!FLAGS_output_tum.empty()) loc.SaveTrajectoryTum(FLAGS_output_tum);
