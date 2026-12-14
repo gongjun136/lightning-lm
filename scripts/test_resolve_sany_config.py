@@ -8,6 +8,7 @@ import tempfile
 import unittest
 
 import yaml
+from prepare_sany_dual_core_site import prepare
 from resolve_sany_config import resolve, required_radar_roles
 
 REPO = Path(__file__).resolve().parents[1]
@@ -52,6 +53,55 @@ class SanyConfigTest(unittest.TestCase):
                             self.assertEqual(load["relocalization_min_lidars"], 1)
                             self.assertEqual(load["tracking_lidar_count"], 0)
                             self.assertEqual(load["lio_point_budgets"], [1500, 1200, 1000])
+
+    def test_dual_core_site_matches_production_settings(self):
+        self.vehicle_config()
+        root = Path(self.temp.name)
+        release = root / "release"
+        prepare(release, str(release), "test_map")
+        path = release / "site/localization.yaml"
+        actual = resolve(path, self.vehicle, CONFIG / "calibrations.yaml")
+        expected = resolve(CONFIG / "localization.yaml", self.vehicle)
+        for config in (actual, expected):
+            for key in ("base_config_path", "base_config_sha256"):
+                config["vehicle_configuration"].pop(key)
+        load = expected["multi_lidar"]["adaptive_load"]
+        self.assertEqual(load["tracking_lidar_count"], 0)
+        load["tracking_lidar_count"] = 1
+        self.assertEqual(actual, expected)
+        self.assertEqual(required_radar_roles(actual), ["front", "left", "right"])
+        self.assertEqual(actual["multi_lidar"]["adaptive_load"]["cloud_publish_min_lidars"], 3)
+
+        # 用模拟入口检查最终传给定位脚本的环境，不需要 ROS 或实车。
+        repo = release / "src/lightning-lm"
+        (repo / "config").mkdir(parents=True)
+        (repo / "config/sany").symlink_to(CONFIG, target_is_directory=True)
+        (repo / "scripts").mkdir()
+        (repo / "scripts/run_sany_lidar_loc.sh").write_text(
+            'printf "%s\\n" "$LIGHTNING_LM_RUN_MODE" "$LIGHTNING_LM_ORIN_DUAL_CORE" '
+            '"$LIGHTNING_LM_LIO_THREADS" "$LIGHTNING_LM_NDT_THREADS" "$LIGHTNING_LM_CONFIG" '
+            '"$LIGHTNING_LM_INSTALL_SETUP" "$SANY_MAP_PATH" "$SANY_RECORD_BAG" "$1"\n')
+        workspace = root / ".config/sany"
+        workspace.mkdir(parents=True)
+        (workspace / "workspace.bash").write_text('export SANY_WS="$HOME"\n')
+        result = subprocess.run(["bash", str(release / "run_loc.sh"), "probe"],
+                                env={"HOME": str(root), "PATH": "/usr/bin:/bin"},
+                                check=True, text=True, capture_output=True)
+        self.assertEqual(result.stdout.splitlines(), [
+            "production", "1", "1", "2", str(path), str(release / "install/setup.bash"),
+            str(root / "maps/test_map"), "0", "probe"])
+
+    def test_dual_core_site_rejects_unsafe_inputs_and_existing_output(self):
+        output = Path(self.temp.name) / "staging"
+        for release, name in [("relative", "map"), ("/x/../y", "map"), ("/x", "../map"),
+                              ('/x"$HOME', "map"), ("/x", "$(id)")]:
+            with self.subTest(release=release, name=name), self.assertRaises(ValueError):
+                prepare(output, release, name)
+        self.assertFalse(output.exists())
+        output.mkdir()
+        with self.assertRaises(FileExistsError):
+            prepare(output, "/opt/release", "map")
+        self.assertEqual(list(output.iterdir()), [])
 
     def test_radar_topology_rejects_inconsistent_snapshot(self):
         self.vehicle_config()
