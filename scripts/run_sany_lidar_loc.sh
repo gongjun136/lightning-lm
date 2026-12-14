@@ -3,7 +3,7 @@
 # C++ run_loc_online launch, and process-group cleanup in one entry point.
 # Field entry: ${SANY_WS}/run.sh; development: bash scripts/run_sany_lidar_loc.sh [run_name].
 # production/diagnostic controls overhead; it does not change the localization algorithm.
-# Watchdog silence captures snapshots only; the in-process relocalizer owns recovery.
+# 看门狗只采集快照，定位算法负责重定位与恢复。
 # Detailed guide: docs/getting_started/shell_script_guide.md (SANY LiDAR section).
 set -Eeuo pipefail
 # Diagnosis must dispatch before launch defaults, ROS discovery or run creation.
@@ -78,6 +78,13 @@ case "${run_mode}" in
 esac
 compute_profile="${LIGHTNING_LM_COMPUTE_PROFILE:-${default_compute_profile}}"
 reduce_nonessential_overhead="${LIGHTNING_LM_REDUCE_NONESSENTIAL_OVERHEAD:-${default_reduce_nonessential_overhead}}"
+dual_core="${LIGHTNING_LM_ORIN_DUAL_CORE:-0}"
+if [[ "$dual_core" == 1 ]]; then
+  export LIGHTNING_LM_CPU_AFFINITY=10-11 LIGHTNING_LM_BACKGROUND_CPUS=11
+  export LIGHTNING_LM_SENSOR_CPUS=10 LIGHTNING_LM_OUTPUT_CPUS=11 LIGHTNING_LM_EXECUTOR_CPUS=11
+  export LIGHTNING_LM_LIO_THREADS=1 LIGHTNING_LM_NDT_THREADS="${LIGHTNING_LM_NDT_THREADS:-2}" LIGHTNING_LM_SOLID_CPU_AFFINITY=0-9
+  export OMP_NUM_THREADS=1 OMP_DYNAMIC=false OMP_PROC_BIND=false OMP_WAIT_POLICY=PASSIVE OPENBLAS_NUM_THREADS=1
+fi
 cpu_affinity="${LIGHTNING_LM_CPU_AFFINITY:-}"
 resource_profile="${LIGHTNING_LM_RESOURCE_PROFILE:-${default_resource_profile}}"
 causal_trace="${LIGHTNING_LM_CAUSAL_TRACE:-${default_resource_profile}}"
@@ -133,7 +140,7 @@ Useful environment variables:
                               Skip high-rate diagnostic I/O: 1=yes, 0=no
                               (mode default: diagnostic=0, production=1)
   LIGHTNING_LM_LIO_THREADS    Override compute_budget.lio_threads (SANY default: 1)
-  LIGHTNING_LM_NDT_THREADS    Override compute_budget.ndt_threads
+  LIGHTNING_LM_NDT_THREADS    覆盖 NDT 线程数。双核模式允许 1 或 2，默认 2。
   LIGHTNING_LM_NDT_MAX_POINTS Override NDT point cap only; LIO budgets come from YAML
   LIGHTNING_LM_RESOURCE_PROFILE
                               /proc process/thread CPU, runqueue wait, memory and I/O:
@@ -146,9 +153,11 @@ Useful environment variables:
                               Override compute_budget.solid_icp_workers
   LIGHTNING_LM_SOLID_WORKER_NICE
                               Override SOLiD worker nice floor: 0=unchanged, 1-19=yield
+  LIGHTNING_LM_ORIN_DUAL_CORE  1 启用双核定位，0 保留原调度（默认）。需要用户管理器获授 cpuset。
+                              跟踪限于 10-11，全局重定位独立使用 0-9。驱动不变。
   LIGHTNING_LM_SOLID_CPU_AFFINITY
                               Optional per-SOLiD-worker CPU list, e.g. 1-5,7;
-                              must be a subset of the process-wide CPU affinity
+                              默认须在进程亲和性范围内，双核模式单独约束重定位进程
   LIGHTNING_LM_CPU_AFFINITY   Optional process-wide taskset CPU list, e.g. 0-9;
                               it does not isolate LIO/NDT/SOLiD within the process
 
@@ -285,6 +294,21 @@ command -v ros2 >/dev/null 2>&1 || fail "ros2 is unavailable after sourcing the 
 command -v timeout >/dev/null 2>&1 || fail "timeout is unavailable."
 command -v python3 >/dev/null 2>&1 || fail "python3 is unavailable."
 command -v setsid >/dev/null 2>&1 || fail "setsid is unavailable."
+[[ "$dual_core" == 0 || "$dual_core" == 1 ]] || fail "LIGHTNING_LM_ORIN_DUAL_CORE 只能为 0 或 1。"
+if [[ "$dual_core" == 1 && ! "$LIGHTNING_LM_NDT_THREADS" =~ ^[12]$ ]]; then
+  fail "双核模式 LIGHTNING_LM_NDT_THREADS 只能为 1 或 2。"
+fi
+scope=()
+if [[ "$dual_core" == 1 ]]; then
+  scope=(/usr/bin/systemd-run --user --scope --quiet --no-ask-password)
+  # 启动前分别探测两个独立的 scope，防止不支持 cpuset 时静默放宽限制。
+  for mask in 10-11 0-9; do
+    timeout 10s "${scope[@]}" "--property=AllowedCPUs=$mask" /usr/bin/taskset -c "$mask" \
+      /bin/bash -c 'group=$(sed -n "s/^0:://p" /proc/self/cgroup)
+        [[ -n "$group" && "$(cat "/sys/fs/cgroup$group/cpuset.cpus.effective")" == "$1" ]]' _ "$mask" ||
+      fail "双核模式预检失败，无法创建 CPU $mask 的独立控制组，请核对 cpuset 授权。"
+  done
+fi
 if [[ -n "${cpu_affinity}" ]]; then
   command -v taskset >/dev/null 2>&1 || fail "taskset is required by LIGHTNING_LM_CPU_AFFINITY."
   taskset --cpu-list "${cpu_affinity}" true >/dev/null 2>&1 ||
@@ -301,7 +325,7 @@ if [[ -n "${LIGHTNING_LM_SOLID_CPU_AFFINITY:-}" ]]; then
       fail "unable to read the launcher's effective CPU affinity."
     effective_process_affinity="${effective_process_affinity##*: }"
   fi
-  cpu_list_is_subset "${LIGHTNING_LM_SOLID_CPU_AFFINITY}" "${effective_process_affinity}" ||
+  [[ "$dual_core" == 1 ]] || cpu_list_is_subset "${LIGHTNING_LM_SOLID_CPU_AFFINITY}" "${effective_process_affinity}" ||
     fail "LIGHTNING_LM_SOLID_CPU_AFFINITY (${LIGHTNING_LM_SOLID_CPU_AFFINITY}) must be a subset of the effective process CPU affinity (${effective_process_affinity})."
 fi
 if [[ "${record_bag}" == "1" ]]; then
@@ -628,6 +652,7 @@ wait_for_inputs || fail "required sensor deliveries are unavailable; see ${run_d
   echo "compute_profile=${compute_profile}"
   echo "compute_profile_storage=dedicated-v1"
   echo "compute_profile_file=results/compute_profile.log"
+  echo "orin_dual_core=$dual_core"
   echo "resource_profile=${resource_profile}"
   echo "causal_trace=${causal_trace}"
   echo "resource_interval_sec=${resource_interval_sec}"
@@ -715,6 +740,9 @@ else
 fi
 # [sany-lidar-launch-localization]
 algorithm_launcher=()
+if [[ "$dual_core" == 1 ]]; then
+  algorithm_launcher+=("${scope[@]}" --property=AllowedCPUs=10-11)
+fi
 if [[ -n "${cpu_affinity}" ]]; then
   algorithm_launcher+=(taskset --cpu-list "${cpu_affinity}")
 fi

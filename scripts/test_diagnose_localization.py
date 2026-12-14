@@ -1135,6 +1135,23 @@ class DiagnosisTest(unittest.TestCase):
         self.assertEqual(d.runtime_contract({'_build': {'contract_id': expected, 'schema': 99}}, [])['status'], 'mismatch')
         self.assertEqual(d.runtime_contract({'_build': {'contract_id': 'old'}}, [])['status'], 'mismatch')
 
+    def test_two_thread_ndt_and_worker_role_are_in_tracking_config(self):
+        self.log.write_text('I1028 21:10:58.002000 42] event=LOC_DUAL_CORE 双核定位 cpuset=10-11 '
+                            'ndt_threads=2 ndt_worker=10 relocalization=0-9\n')
+        _, config = d.log_rows(self.log, d.MIB, [], dt.datetime(2026, 10, 28, tzinfo=dt.timezone.utc), [])
+        self.assertEqual(config['_tracking_affinity']['ndt_worker'], '10')
+        self.assertEqual(config['_tracking_affinity']['ndt_threads'], '2')
+
+    def test_dual_core_and_worker_failure_are_not_a_relocalization_acceptance(self):
+        self.log.write_text('I1028 21:10:58.002000 42] event=LOC_DUAL_CORE 双核定位 cpuset=10-11 ndt_threads=1\n'
+                            'E1028 21:10:58.102000 42] event=LOC_RELOCALIZATION_WORKER_FAILED 独立重定位未提交 reason=stale_result\n')
+        context = []
+        _, config = d.log_rows(self.log, d.MIB, [], dt.datetime(2026, 10, 28, tzinfo=dt.timezone.utc), context)
+        self.assertEqual(config['_tracking_affinity']['cpuset'], '10-11')
+        report = d.relocalization_acceptance_report(context)
+        self.assertFalse(report['latest']['accepted'])
+        self.assertEqual(report['latest']['reason'], 'stale_result')
+
     def test_log_reads_compiled_version_and_relocalization_clue(self):
         self.log.write_text('I1028 21:10:58.002000 42] LOCALIZATION_DIAGNOSTIC_BUILD schema=2 contract_id=abc source_revision=123\n'
                             'I1028 21:10:58.102000 42] GLOBAL_RELOCALIZATION[solid_kiss] accepted: candidate=221\n'
@@ -1183,10 +1200,10 @@ class DiagnosisTest(unittest.TestCase):
     def test_protections_do_not_split_or_add_safety_fault_episodes(self):
         first = 'I1028 12:00:00.000000 42] SAFETY_DIAGNOSTIC sequence=1 raw_runstate=4 published_runstate=4 yaw_condition=2\n'
         last = 'I1028 12:00:02.000000 42] SAFETY_DIAGNOSTIC sequence=2 raw_runstate=0 published_runstate=0\n'
-        self.log.write_text(first + last)
+        self.log.write_bytes((first + last).encode())
         baseline = d.analyze(self.run, None, '指定路径', [])['findings']
-        self.log.write_text(first +
-            'W1028 12:00:01.000000 42] adaptive lidar load step 1 -> 2, processing_ms=80, latency_ms=20, tracking_healthy=1\n' + last)
+        self.log.write_bytes((first +
+            'W1028 12:00:01.000000 42] adaptive lidar load step 1 -> 2, processing_ms=80, latency_ms=20, tracking_healthy=1\n' + last).encode())
         report = d.analyze(self.run, None, '指定路径', [])
         self.assertEqual(baseline[0]['end_source'], f'{self.log}:byte={len(first.encode())}')
         self.assertEqual(report['findings'][0]['end_source'],

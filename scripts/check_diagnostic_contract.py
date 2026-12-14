@@ -10,6 +10,12 @@ ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / 'scripts/diagnose_contract.json'
 SOURCES = (
     'src/app/run_loc_online.cc',
+    'src/utils/thread_scheduling.cc',
+    'src/utils/thread_scheduling.h',
+    'src/core/localization/lidar_loc/pclomp/ndt_omp_impl.hpp',
+    'src/utils/relocalization_channel.h',
+    'src/utils/relocalization_channel.cc',
+    'src/core/localization/lidar_loc/relocalization_process.cc',
     'src/utils/input_timing_monitor.h',
     'src/utils/lidar_frame_watchdog.h',
     'src/core/localization/radar_input_frame_monitor.h',

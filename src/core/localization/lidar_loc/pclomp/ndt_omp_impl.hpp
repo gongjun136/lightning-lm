@@ -43,6 +43,9 @@
 #ifndef PCL_REGISTRATION_NDT_OMP_IMPL_H_
 #define PCL_REGISTRATION_NDT_OMP_IMPL_H_
 
+#include <stdexcept>
+#include "utils/thread_scheduling.h"
+
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 template <typename PointSource, typename PointTarget>
 pclomp::NormalDistributionsTransform<PointSource, PointTarget>::NormalDistributionsTransform()
@@ -315,9 +318,7 @@ double pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeDe
   std::vector<std::vector<float>> distancess(num_threads_);
 
   // Update gradient and hessian for each point, line 17 in Algorithm 2 [Magnusson 2009]
-  #pragma omp parallel for num_threads(num_threads_) schedule(guided, 8)
-  for (int idx = 0; idx < input_->points.size(); idx++) {
-    int thread_n = omp_get_thread_num();
+  const auto accumulate_point = [&](int idx, int thread_n) {
 
     // Original Point and Transformed Point
     PointSource x_pt, x_trans_pt;
@@ -387,7 +388,19 @@ double pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeDe
     scores[thread_n] += score_pt;
     score_gradients[thread_n].noalias() += score_gradient_pt;
     hessians[thread_n].noalias() += hessian_pt;
+  };
+
+  bool team_ok = true;
+  #pragma omp parallel num_threads(num_threads_) reduction(&&:team_ok)
+  {
+    team_ok = ::lightning::threading::ConfigureNdtTeamMember();
+    const int thread_n = omp_get_thread_num();
+    #pragma omp for schedule(guided, 8) nowait
+    for (int idx = 0; idx < input_->points.size(); ++idx) {
+      if (team_ok) accumulate_point(idx, thread_n);
+    }
   }
+  if (!team_ok) throw std::runtime_error("NDT 线程数或绑核状态与双核配置不符");
 
   for (int i = 0; i < num_threads_; i++) {
     score += scores[i];

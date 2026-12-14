@@ -9,6 +9,9 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <iostream>
+#include <sstream>
+#include <fstream>
+#include <filesystem>
 #include <omp.h>
 
 #include <pthread.h>
@@ -23,6 +26,9 @@ namespace {
 constexpr int kMaxNice = 19;
 std::array<std::vector<int>, 4> online_masks;
 bool online_policy_enabled = false;
+bool dual_core_tracking = false;
+int dual_core_ndt_threads = 1;
+constexpr int kMatchNice = 5;
 
 std::string_view Trim(std::string_view text) {
     while (!text.empty() && (text.front() == ' ' || text.front() == '\t')) {
@@ -186,11 +192,86 @@ bool ConfigureCurrentThread(const std::string& name, int nice_floor,
     return success;
 }
 
+bool DualCoreTracking() { return dual_core_tracking; }
+int DualCoreNdtThreads() { return dual_core_ndt_threads; }
+
+bool CheckEffectiveCpuset(const std::string& expected, std::string* error) {
+    std::ifstream groups("/proc/self/cgroup");
+    std::string line;
+    while (std::getline(groups, line)) {
+        if (line.rfind("0::/", 0) != 0 || line.find("..") != std::string::npos) continue;
+        const auto path = std::filesystem::path("/sys/fs/cgroup") /
+                          line.substr(4) / "cpuset.cpus.effective";
+        std::string effective;
+        std::ifstream source(path);
+        if (std::getline(source, effective) && effective == expected) return true;
+        break;
+    }
+    SetError(error, "进程不在指定的 cpuset 控制组，要求 CPU " + expected);
+    return false;
+}
+
+bool ValidateDualCoreRoles(const std::vector<int>& background, const std::vector<int>& sensor,
+                           const std::vector<int>& output, const std::vector<int>& executor,
+                           std::string* error) {
+    if (sensor != std::vector<int>{10} || background != std::vector<int>{11} ||
+        output != background || executor != background) {
+        SetError(error, "双核模式要求传感器运行在 CPU 10，后台、执行器和输出运行在 CPU 11");
+        return false;
+    }
+    return true;
+}
+
+bool ConfigureNdtTeamMember() {
+    if (!dual_core_tracking) return true;
+    if (omp_get_num_threads() != dual_core_ndt_threads) return false;
+    if (omp_get_thread_num() == 0) return true;
+    // A new OpenMP worker inherits CPU 11 from loc_match. Move only this
+    // helper to the validated CPU 10 mask. Never change the sensor thread.
+    thread_local bool configured = false;
+    if (configured) return true;
+    try {
+        ApplyOnlineThreadRole(OnlineThreadRole::kSensor, "loc_ndt_worker");
+        std::string error;
+        if (!ConfigureCurrentThread("loc_ndt_worker", kMatchNice, {10}, &error)) {
+            std::cerr << "event=LOC_SCHEDULING_FAILED NDT 辅助线程配置失败 detail=" << error << '\n';
+            return false;
+        }
+        configured = true;
+        return true;
+    } catch (const std::exception& ex) {
+        std::cerr << "event=LOC_SCHEDULING_FAILED NDT 辅助线程绑核失败 detail=" << ex.what() << '\n';
+        return false;
+    }
+}
+
+void ConfigureMatchThread() {
+    ApplyOnlineThreadRole(OnlineThreadRole::kBackground, "loc_match");
+    if (dual_core_tracking) {
+        std::string error;
+        if (!ConfigureCurrentThread("loc_match", kMatchNice, {11}, &error))
+            throw std::runtime_error("双核匹配线程调度失败: " + error);
+        if (dual_core_ndt_threads == 2) {
+            omp_set_dynamic(0);
+            bool ok = true;
+            #pragma omp parallel num_threads(2) reduction(&&:ok)
+            { ok = ConfigureNdtTeamMember(); }
+            if (!ok) throw std::runtime_error("双核 NDT 未成功创建并绑定两个线程");
+        }
+    }
+}
+
 bool InitializeOnlineThreadPolicy(std::string* error) {
+    const char* value = std::getenv("LIGHTNING_LM_ORIN_DUAL_CORE");
+    if (value && std::string_view(value) != "1" && std::string_view(value) != "0") {
+        SetError(error, "LIGHTNING_LM_ORIN_DUAL_CORE 必须为 0 或 1");
+        return false;
+    }
+    const bool dual = value && std::string_view(value) == "1";
     const std::array<const char*, 4> names{{
         "LIGHTNING_LM_BACKGROUND_CPUS", "LIGHTNING_LM_SENSOR_CPUS",
         "LIGHTNING_LM_OUTPUT_CPUS", "LIGHTNING_LM_EXECUTOR_CPUS"}};
-    bool requested = false;
+    bool requested = dual;
     for (const auto* name : names) requested |= std::getenv(name) != nullptr;
     if (!requested) return true;
     cpu_set_t original;
@@ -209,13 +290,26 @@ bool InitializeOnlineThreadPolicy(std::string* error) {
             if (!CPU_ISSET(cpu, &original)) {
                 SetError(error, "online CPU role exceeds startup affinity"); return false;
             }
-            if (i && std::find(candidate[0].begin(), candidate[0].end(), cpu) != candidate[0].end()) {
+            if (!dual && i && std::find(candidate[0].begin(), candidate[0].end(), cpu) != candidate[0].end()) {
                 SetError(error, "background and critical CPU roles overlap"); return false;
             }
         }
     }
+    if (dual) {
+        if (!ValidateDualCoreRoles(candidate[0], candidate[1], candidate[2], candidate[3], error) ||
+            !CheckEffectiveCpuset("10-11", error)) return false;
+        const char* lio = std::getenv("LIGHTNING_LM_LIO_THREADS");
+        const char* ndt = std::getenv("LIGHTNING_LM_NDT_THREADS");
+        if (!lio || std::string_view(lio) != "1" || !ndt ||
+            (std::string_view(ndt) != "1" && std::string_view(ndt) != "2")) {
+            SetError(error, "双核模式要求 LIO 为 1 线程，NDT 为 1 或 2 线程");
+            return false;
+        }
+        dual_core_ndt_threads = ndt[0] - '0';
+    }
     if (!ConfigureCurrentThread("loc_init", 0, candidate[0], error)) return false;
     online_masks = std::move(candidate);
+    dual_core_tracking = dual;
     online_policy_enabled = true;
     return true;
 }
@@ -234,8 +328,10 @@ void ApplyOnlineThreadRole(OnlineThreadRole role, const std::string& name) {
     const int status = pthread_setname_np(pthread_self(), name.substr(0, 15).c_str());
     if (status) throw std::runtime_error("online thread naming failed for " + name);
     // One record per role assignment; usable before ROS/glog initialization.
-    std::cerr << "ONLINE_THREAD_AFFINITY tid=" << syscall(SYS_gettid)
-              << " name=" << name << " cpus=" << FormatCpuList(cpus) << std::endl;
+    std::ostringstream record;
+    record << "ONLINE_THREAD_AFFINITY tid=" << syscall(SYS_gettid)
+           << " name=" << name << " cpus=" << FormatCpuList(cpus) << '\n';
+    std::cerr << record.str();
 }
 
 void ApplyOnlineParallelWorkerPolicy() {

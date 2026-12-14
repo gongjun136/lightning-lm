@@ -36,6 +36,7 @@
 #include "wrapper/ros_utils.h"
 #include "utils/online_logging.h"
 #include "utils/thread_scheduling.h"
+#include "core/localization/lidar_loc/lidar_loc.h"
 #include "utils/causal_trace.h"
 
 DEFINE_string(config, "./config/default.yaml", "配置文件");
@@ -110,6 +111,10 @@ int main(int argc, char** argv) {
     FLAGS_colorlogtostderr = true;
     FLAGS_stderrthreshold = google::INFO;
 
+    if (argc == 4 && std::string_view(argv[1]) == "--relocalization-worker") {
+        FLAGS_logtostderr = true;
+        return lightning::loc::LidarLoc::RunRelocalizationWorker(argv[2], argv[3]);
+    }
     google::ParseCommandLineFlags(&argc, &argv, true);
     using namespace lightning;
 
@@ -119,6 +124,12 @@ int main(int argc, char** argv) {
         return 2;
     }
     OnlineLogging online_logging;
+    if (threading::DualCoreTracking()) {
+        LOG(INFO) << "event=LOC_DUAL_CORE 双核定位已启用 cpuset=10-11 sensor=10 match=11 "
+                     "executor=11 output=11 lio_threads=1 ndt_threads=" << threading::DualCoreNdtThreads()
+                  << " ndt_worker=" << (threading::DualCoreNdtThreads() == 2 ? "10" : "off")
+                  << " relocalization=0-9";
+    }
     // Start the optional trace writer while the main thread still has the
     // background mask; lazy initialization from a critical callback would
     // otherwise inherit the critical mask.

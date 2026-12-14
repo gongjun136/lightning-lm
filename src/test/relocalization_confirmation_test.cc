@@ -4,12 +4,15 @@
 #include <iostream>
 #include <pcl/io/pcd_io.h>
 #include <unistd.h>
+#include <sys/wait.h>
+#include "utils/relocalization_channel.h"
 
 namespace lightning::loc {
 class ConfirmationRetrieval final : public GlobalRelocalizer {
  public:
     int calls = 0;
     bool throttled = false;
+    std::string health_probe;
     std::vector<double> offsets{0.0};
     bool Init(const std::string&, const std::string&, const SE3&) override { return true; }
     void ResetQuery() override {}
@@ -18,6 +21,11 @@ class ConfirmationRetrieval final : public GlobalRelocalizer {
     const char* Name() const override { return "confirmation_fixture"; }
     std::optional<RelocalizationResult> AddFrame(const CloudPtr&, const SE3&, double stamp) override {
         ++calls;
+        if (!health_probe.empty()) {
+            std::ofstream(health_probe + ".retrieving") << calls;
+            for (int i = 0; i < 2000 && !std::filesystem::exists(health_probe + ".continue"); ++i)
+                usleep(1000);
+        }
         if (throttled) return std::nullopt;
         RelocalizationResult out;
         out.attempted = out.accepted = out.candidate_found = !offsets.empty();
@@ -59,6 +67,29 @@ struct LidarLocRegressionAccess {
         loc.current_timestamp_ = stamp;
         return loc.TryGlobalRelocalization(cloud);
     }
+    static int Serve(const std::string& path, bool probe) {
+        LidarLoc worker;
+        auto* backend = Prepare(worker, {}, path);
+        if (probe) backend->health_probe = path + "/probe";
+        worker.worker_mode_ = true;
+        RelocalizationChannel channel(STDIN_FILENO);
+        return worker.ServeRelocalization(channel) ? 0 : 1;
+    }
+    static pid_t Start(LidarLoc& loc, const std::string& path, bool probe = false) {
+        loc.global_relocalizer_.reset();
+        loc.remote_ready_ = true;
+        loc.worker_ready_ = false;
+        loc.worker_generation_ = loc.lio_health_generation_.load();
+        loc.worker_started_ = std::chrono::steady_clock::now();
+        loc.relocalization_channel_ = std::make_unique<RelocalizationChannel>();
+        auto& channel = *loc.relocalization_channel_;
+        if (!channel.Start({"/proc/self/exe", "--test-worker", path, probe ? "probe" : "normal"})) throw std::runtime_error("无法启动重定位测试");
+        while (!channel.HasInput() && std::chrono::steady_clock::now() - loc.worker_started_ < std::chrono::seconds(15))
+            usleep(1000);
+        if (!channel.HasInput()) throw std::runtime_error("子进程未完成准备");
+        return channel.Pid();
+    }
+    static bool Released(const LidarLoc& loc) { return !loc.relocalization_channel_; }
     static int Count(const LidarLoc& loc) { return loc.pending_relocalization_.confirmation_count; }
     static double Created(const LidarLoc& loc) { return loc.pending_relocalization_.created_timestamp; }
     static std::string Reason(const LidarLoc& loc) { return loc.last_match_stats_.relocalization_reason; }
@@ -74,9 +105,11 @@ struct LidarLocRegressionAccess {
 
 static void Require(bool condition, const char* message) { if (!condition) throw std::runtime_error(message); }
 
-int main() {
+int main(int argc, char** argv) {
     using namespace lightning;
     using A = loc::LidarLocRegressionAccess;
+    if (argc == 4 && std::string(argv[1]) == "--test-worker")
+        return A::Serve(argv[2], std::string(argv[3]) == "probe");
     const auto folder = std::filesystem::temp_directory_path() / ("relocal_confirmation_" + std::to_string(getpid()));
     try {
         Require(!std::filesystem::exists(folder), "合成目录不能覆盖旧结果");
@@ -93,6 +126,58 @@ int main() {
         pcl::io::savePCDFileBinary((folder/"global.pcd").string(),*map);
         {std::ofstream f(folder/"index.txt");f<<"0 0 0\n0 0 0 "<<(folder/"0.pcd").string()<<"\n# functional points\n";}
         const auto prepare=[&](loc::LidarLoc& x){return A::Prepare(x,map,folder.string());};
+        {
+            loc::LidarLoc x;
+            prepare(x);
+            auto child = A::Start(x, folder.string());
+            Require(!A::Attempt(x, scan, 10) && A::Reason(x) == "awaiting_consistent_window",
+                    "子进程必须完成首帧精配但不能直接提交");
+            Require(!A::Attempt(x, scan, 10), "重复帧不可跨进程累计");
+            Require(A::Attempt(x, scan, 10.1) && A::Released(x) && A::Reason(x) == "accepted",
+                    "两次独立支持后主进程提交并释放子进程");
+            Require(waitpid(child, nullptr, WNOHANG) < 0 && errno == ECHILD, "重定位子进程必须回收");
+        }
+        {
+            loc::LidarLoc x;
+            prepare(x);
+            A::Start(x, folder.string());
+            Require(!A::Attempt(x, scan, 20), "准备跨进程健康检查");
+            x.ObserveLioHealth(false);
+            Require(!A::Attempt(x, scan, 20.1) && A::Released(x), "健康状态失效后必须丢弃子进程窗口");
+            x.ObserveLioHealth(true);
+            A::Start(x, folder.string());
+            Require(!A::Attempt(x, scan, 20.2), "重启后必须重新收集支持");
+            x.RequestGlobalRelocalization();
+            Require(A::Released(x), "外部重定位请求必须释放上个窗口");
+        }
+        {
+            loc::LidarLoc x;
+            prepare(x);
+            A::Start(x, folder.string(), true);
+            std::thread health([&] {
+                for (int i = 0; i < 3000 && !std::filesystem::exists(folder / "probe.retrieving"); ++i)
+                    usleep(1000);
+                x.ObserveLioHealth(false);
+                x.ObserveLioHealth(true);
+                std::ofstream(folder / "probe.continue") << "ok";
+            });
+            const bool accepted = A::Attempt(x, scan, 25);
+            health.join();
+            Require(!accepted && A::Released(x) && A::Reason(x) == "stale_result",
+                    "检索期间出现健康状态跳变，旧结果不得提交或累计");
+        }
+        {
+            loc::RelocalizationChannel silent;
+            Require(silent.Start({"/bin/sleep", "2"}), "启动超时测试");
+            char data = 0;
+            const auto start = std::chrono::steady_clock::now();
+            Require(!silent.Receive(&data, 1, start + std::chrono::milliseconds(30)) &&
+                    std::chrono::steady_clock::now() - start < std::chrono::seconds(1), "通道读取必须有界");
+            loc::RelocalizationChannel crash;
+            Require(crash.Start({"/bin/false"}), "启动提前退出测试");
+            Require(!crash.Receive(&data, 1, start + std::chrono::seconds(1)), "提前退出不得产生有效响应");
+            Require(!crash.Send(&data, 1, start + std::chrono::seconds(1)), "子进程退出后写入不得触发 SIGPIPE");
+        }
         {
             loc::LidarLoc x;auto* b=prepare(x);
             Require(!A::Attempt(x,scan,100) && A::Count(x)==1,"首次新检索只能提供一次支持");

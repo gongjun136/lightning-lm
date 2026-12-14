@@ -37,6 +37,8 @@ add_library(${PROJECT_NAME}.libs SHARED
         core/localization/solid_relocalizer.cc
         core/localization/point_to_plane_registration.cc
         core/localization/lidar_loc/lidar_loc.cc
+        core/localization/lidar_loc/relocalization_process.cc
+        utils/relocalization_channel.cc
         core/localization/lidar_loc/pclomp/ndt_omp.cpp
         core/localization/lidar_loc/pclomp/voxel_grid_covariance_omp.cpp
 
@@ -129,7 +131,7 @@ if(BUILD_TESTING)
     add_executable(radar_input_frame_monitor_test test/radar_input_frame_monitor_test.cc)
     target_link_libraries(radar_input_frame_monitor_test ${PROJECT_NAME}.libs ${third_party_libs})
     add_test(NAME radar_input_frame_monitor_test COMMAND $<TARGET_FILE:radar_input_frame_monitor_test>)
-    add_executable(match_failure_recorder_test test/match_failure_recorder_test.cc utils/match_failure_recorder.cc)
+    add_executable(match_failure_recorder_test test/match_failure_recorder_test.cc utils/match_failure_recorder.cc utils/thread_scheduling.cc)
     target_include_directories(match_failure_recorder_test PRIVATE ${PROJECT_BINARY_DIR}/generated)
     target_link_libraries(match_failure_recorder_test ${PCL_LIBRARIES} yaml-cpp glog OpenSSL::Crypto)
     add_test(NAME match_failure_recorder_test COMMAND $<TARGET_FILE:match_failure_recorder_test>)
@@ -307,6 +309,8 @@ if(BUILD_TESTING)
     add_test(NAME localization_input_locking_test COMMAND $<TARGET_FILE:localization_input_locking_test>)
     add_test(NAME compute_profiling_test COMMAND $<TARGET_FILE:compute_profiling_test>)
     add_test(NAME compute_budget_test COMMAND $<TARGET_FILE:compute_budget_test>)
+    add_test(NAME verify_localization_affinity_test
+        COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/scripts/test_verify_localization_affinity.py)
     add_test(NAME thread_scheduling_test COMMAND $<TARGET_FILE:thread_scheduling_test>)
     add_test(NAME laser_mapping_projection_test COMMAND $<TARGET_FILE:laser_mapping_projection_test>)
     add_test(NAME laser_mapping_timing_test COMMAND $<TARGET_FILE:laser_mapping_timing_test>)

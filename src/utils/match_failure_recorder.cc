@@ -1,5 +1,6 @@
 #include "utils/match_failure_recorder.h"
 #include "utils/tracking_overlap_policy.h"
+#include "utils/thread_scheduling.h"
 
 #include <algorithm>
 #include <atomic>
@@ -157,6 +158,13 @@ std::string ConfigureWriter() {
     if (setpriority(PRIO_PROCESS, 0, nice_value) != 0) throw std::runtime_error("cannot lower writer priority");
     cpu_set_t allowed; CPU_ZERO(&allowed);
     if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) throw std::runtime_error("cannot read writer affinity");
+    if (threading::DualCoreTracking()) {
+        // 同一进程的归档仍受原有速率、空间和队列限制。
+        std::string error;
+        if (!threading::ConfigureCurrentThread("loc_snapshot", nice_value, {11}, &error))
+            throw std::runtime_error("双核快照写线程调度失败: " + error);
+        return "{\"policy\":\"SCHED_OTHER\",\"nice\":" + std::to_string(nice_value) + ",\"cpus\":[11]}";
+    }
     CPU_CLR(10, &allowed); CPU_CLR(11, &allowed);
     std::ifstream isolated("/sys/devices/system/cpu/isolated"); std::string list; std::getline(isolated, list);
     std::istringstream ranges(list); std::string range;

@@ -14,6 +14,7 @@
 #include <iostream>
 #include <pcl/kdtree/kdtree_flann.h>
 #include <sensor_msgs/msg/point_cloud2.hpp>
+#include <chrono>
 #include <thread>
 
 #include "common/nav_state.h"
@@ -34,6 +35,8 @@ class PangolinWindow;
 }
 
 namespace lightning::loc {
+
+class RelocalizationChannel;
 
 /**
  * @brief 管理激光点云的地图定位、跟踪与重定位。
@@ -117,9 +120,31 @@ class LidarLoc {
     };
 
     /// 最近匹配和重定位的诊断快照；比例仅在对应检查执行后有意义。
-    struct MatchStats {
+    struct MatchMetrics {
         double confidence = 0.0;  ///< 最近精配分数：NDT 变换分数或平面 ICP 的 1/(1+RMSE)，不是统一标定的概率。
         int iterations = 0;  ///< 本次匹配使用的迭代次数。
+        int active_map_chunks = 0;  ///< 本次匹配加载的地图块数量。
+        bool relocalization_attempted = false;  ///< 本帧是否尝试全局重定位。
+        bool relocalization_candidate_found = false;  ///< 本次重定位是否检索到候选。
+        bool relocalization_accepted = false;  ///< 本次重定位是否接受候选。
+        int relocalization_candidate_id = -1;  ///< 本次重定位候选的数据库 ID。
+        double relocalization_score = 0.0;  ///< 本次重定位候选检索分值。
+        int relocalization_candidate_count = 0;  ///< 本次检索返回的候选数量。
+        int relocalization_candidates_prechecked = 0;  ///< 本次预检查阶段的候选总数，含关闭检查时直接放行的候选。
+        int relocalization_confirmation_count = 0;  ///< 当前候选连续确认的次数。
+        int relocalization_query_submap_size = 0;  ///< 本次查询使用的子地图帧数。
+        double relocalization_search_time_ms = 0.0;  ///< 本次候选检索耗时（ms）。
+        bool map_consistency_evaluated = false;  ///< 是否进入地图一致性检查；缺少前置数据时也为真，需结合点数和通过标志。
+        bool map_consistency_passed = false;  ///< 是否通过地图一致性验证。
+        std::size_t map_consistency_points = 0;  ///< 地图一致性验证使用的点数。
+        double map_inside_xy_ratio = 0.0;  ///< 候选点落在地图水平边界内的比例。
+        double map_inside_xyz_ratio = 0.0;  ///< 候选点落在地图三维边界内的比例。
+        double map_overlap_ratio = 0.0;  ///< 候选点与静态地图近邻重合的比例。
+        double map_min_gravity_alignment_cos = diagnostics::UnknownMinGravityCos();  ///< 本次地图检查实际阈值，未检查时未知。
+        double map_gravity_alignment_cos = 0.0;  ///< 候选重力方向与地图竖直方向的一致性余弦。
+    };
+
+    struct MatchStats : MatchMetrics {
         bool ndt_metrics_available = false, ndt_converged = false;
         bool ndt_numerical_failure = false;
         bool ndt_transform_finite = false, ndt_confidence_finite = false;
@@ -132,31 +157,14 @@ class LidarLoc {
         bool success = false;  ///< 最近局部配准及后续门控结果；并非每次 ProcessCloud() 都刷新。
         bool registration_pose_available = false;  ///< 本次精配确实产生了有限位姿，不能将初值伪装成匹配结果。
         const char* registration_reason = "not_attempted";  ///< NDT 基础配准判定说明，指向静态字符串；后续门控拒绝时也可能仍为 accepted。
-        int active_map_chunks = 0;  ///< 本次匹配加载的地图块数量。
-        bool relocalization_attempted = false;  ///< 本帧是否尝试全局重定位。
-        bool relocalization_candidate_found = false;  ///< 本次重定位是否检索到候选。
-        bool relocalization_accepted = false;  ///< 本次重定位是否接受候选。
-        int relocalization_candidate_id = -1;  ///< 本次重定位候选的数据库 ID。
-        double relocalization_score = 0.0;  ///< 本次重定位候选检索分值。
-        int relocalization_candidate_count = 0;  ///< 本次检索返回的候选数量。
-        int relocalization_candidates_prechecked = 0;  ///< 本次预检查阶段的候选总数，含关闭检查时直接放行的候选。
-        int relocalization_confirmation_count = 0;  ///< 当前候选连续确认的次数。
-        int relocalization_query_submap_size = 0;  ///< 本次查询使用的子地图帧数。
-        double relocalization_search_time_ms = 0.0;  ///< 本次候选检索耗时（ms）。
         std::string relocalization_reason;  ///< 本次重定位的接受或拒绝原因。
-        bool map_consistency_evaluated = false;  ///< 是否进入地图一致性检查；缺少前置数据时也为真，需结合点数和通过标志。
-        bool map_consistency_passed = false;  ///< 是否通过地图一致性验证。
         const char* map_rejection_reason = "not_evaluated";
-        std::size_t map_consistency_points = 0;  ///< 地图一致性验证使用的点数。
-        double map_inside_xy_ratio = 0.0;  ///< 候选点落在地图水平边界内的比例。
-        double map_inside_xyz_ratio = 0.0;  ///< 候选点落在地图三维边界内的比例。
-        double map_overlap_ratio = 0.0;  ///< 候选点与静态地图近邻重合的比例。
-        double map_min_gravity_alignment_cos = diagnostics::UnknownMinGravityCos();  ///< 本次地图检查实际阈值，未检查时未知。
-        double map_gravity_alignment_cos = 0.0;  ///< 候选重力方向与地图竖直方向的一致性余弦。
     };
 
     /// 构造匹配器并保存初始选项；地图和线程由 Init() 准备。
     explicit LidarLoc(Options options = Options());
+    // 仅供本程序的重定位子进程入口使用，不启动 ROS 或在线输出。
+    static int RunRelocalizationWorker(const std::string& config, const std::string& map);
     /// 停止取证写入并等待仍可连接的地图线程，不执行 Finish() 的地图持久化。
     virtual ~LidarLoc();
 
@@ -382,6 +390,11 @@ class LidarLoc {
      * @see @ref loc_read_confirmation "全局候选的连续确认"
      */
     bool TryGlobalRelocalization(const CloudPtr& input);
+    bool RunIsolatedAttempt(const CloudPtr& input, std::uint64_t generation);
+    bool RelocalizationReady() const;
+    bool CommitRelocalization(const SE3& refined_pose, double refinement_score,
+                              MatchStats summary, double confirmation_interval);
+    bool ServeRelocalization(RelocalizationChannel& channel);
     /// 仅新扫描的新检索支持可增加确认；推进候选和不健康区间不计数。
     bool ConfirmRelocalization(const SE3& refined_pose, bool fresh_retrieval);
     /// 在匹配线程消费健康/外部重置、过期请求，不跨线程修改候选集合。
@@ -555,6 +568,14 @@ class LidarLoc {
     bool update_map_quit_ = false;  ///< 请求地图更新线程退出的标志；不提供通用线程同步保证。
     std::thread update_map_thread_;            ///< 地图更新
     std::shared_ptr<TiledMap> map_ = nullptr;  ///< 按位姿加载活动块并管理动态层的分块地图。
+    std::unique_ptr<RelocalizationChannel> relocalization_channel_;
+    std::uint64_t worker_generation_ = 0, request_sequence_ = 0;
+    std::string worker_config_;
+    std::chrono::steady_clock::time_point worker_started_{}, retry_after_{};
+    bool worker_ready_ = false;
+    bool remote_ready_ = false, worker_mode_ = false, worker_has_evidence_ = false;
+    diagnostics::MatchFailureRecorder::Frame worker_evidence_;
+    double worker_interval_ = 0.0;
     std::unique_ptr<GlobalRelocalizer> global_relocalizer_;  ///< 当前选择的全局候选检索后端。
     std::string relocalization_backend_name_ = "btc";  ///< 全局检索后端名称，如 BTC 或 SOLiD。
     std::shared_ptr<PointToPlaneRegistration> relocalization_plane_registration_;  ///< 重定位候选的点面精配验证器。

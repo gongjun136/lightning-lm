@@ -43,6 +43,8 @@
 #include "io/yaml_io.h"
 #include "ui/pangolin_window.h"
 #include "utils/compute_budget.h"
+#include "utils/thread_scheduling.h"
+#include "utils/relocalization_channel.h"
 #include "utils/match_failure_recorder.h"
 #include "diagnostic_build_info.h"
 #include "utils/timer.h"
@@ -497,6 +499,12 @@ bool LidarLoc::Init(const std::string& config_path) {
     options_.map_option_.save_dyn_when_quit_ = yaml.GetValue<bool>("maps", "save_dyn_when_quit");
     options_.map_option_.save_dyn_when_unload_ = yaml.GetValue<bool>("maps", "save_dyn_when_unload");
 
+    if (worker_mode_) {
+        options_.map_option_.save_dyn_when_quit_ = false;
+        options_.map_option_.save_dyn_when_unload_ = false;
+        options_.map_option_.delete_when_unload_ = false;
+        options_.relocalization_debug_dir_.clear();
+    }
     map_ = std::make_shared<TiledMap>(options_.map_option_);
     if (!map_->LoadMapIndex()) return false;
     if (options_.enable_relocalization_map_consistency_ && !BuildRelocalizationMapCache()) {
@@ -531,6 +539,14 @@ bool LidarLoc::Init(const std::string& config_path) {
         }
         LOG(WARNING) << relocalization_backend_name_
                      << " 重定位不可用，继续启用 NDT 定位";
+    }
+
+    if (worker_mode_) return global_relocalizer_->IsReady();
+    if (threading::DualCoreTracking()) {
+        // 保留启动时的数据库和坐标系检查，但不在常驻进程中保留检索线程池。
+        remote_ready_ = global_relocalizer_->IsReady();
+        worker_config_ = config_path;
+        global_relocalizer_.reset();
     }
 
     // 阶段 7：加入恢复位姿并启动地图线程。
@@ -845,6 +861,7 @@ bool LidarLoc::InitWithFP(CloudPtr input, const SE3& fp_pose) {
     }
 
     if (loc_inited_) {
+        relocalization_channel_.reset();
         evidence_ever_localized_ = true;
         if (match_failure_recorder_) match_failure_recorder_->ObserveTracking(true);
         current_timestamp_ = math::ToSec(input->header.stamp);
@@ -958,6 +975,11 @@ diagnostics::MatchFailureRecorder::Frame LidarLoc::MakeFailureEvidence(
 
 bool LidarLoc::RecordFailureEvidence(const CloudPtr& input,
                                     const diagnostics::MatchFailureRecorder::Frame& frame) {
+    if (worker_mode_) {
+        worker_evidence_ = frame;
+        worker_has_evidence_ = true;
+        return true;
+    }
     if (!match_failure_recorder_) return false;
     // 同一初始化调用中功能点可能已成功，后续全局检索失败不应记为失锁。
     if (loc_inited_ && frame.phase != diagnostics::MatchFailureRecorder::Phase::kTracking) return false;
@@ -1060,12 +1082,84 @@ bool LidarLoc::ConfirmRelocalization(const SE3& refined_pose, bool fresh_retriev
     return pending_relocalization_.confirmation_count >= options_.relocalization_confirmation_count_;
 }
 
+bool LidarLoc::RelocalizationReady() const {
+    return remote_ready_ || (global_relocalizer_ && global_relocalizer_->IsReady());
+}
+
+bool LidarLoc::CommitRelocalization(const SE3& refined_pose, double refinement_score,
+                                    MatchStats summary, double confirmation_interval) {
+    // 阶段 6：提交接受的地图位姿。
+    loc_inited_ = true;
+    current_abs_pose_ = refined_pose;
+    last_abs_pose_ = refined_pose;
+    // [loc-confirmation-commit]
+    last_abs_pose_set_ = true;
+    current_score_ = refinement_score;
+    map_height_ = refined_pose.translation().z();
+    localization_result_.timestamp_ = current_timestamp_;
+    localization_result_.confidence_ = refinement_score;
+    localization_result_.pose_ = refined_pose;
+    localization_result_.lidar_match_stamp_ = current_timestamp_;
+    localization_result_.lidar_match_started_steady_ns_ = current_match_started_steady_ns_;
+    localization_result_.lidar_loc_valid_ = true;
+    localization_result_.status_ = LocalizationStatus::GOOD;
+    if (current_lo_pose_set_) {
+        last_lo_pose_ = current_lo_pose_;
+        last_lo_pose_set_ = true;
+    }
+    if (current_dr_pose_set_) {
+        last_dr_pose_ = current_dr_pose_;
+        last_dr_pose_set_ = true;
+    }
+    fp_init_fail_pose_vec_.clear();
+    fp_last_tried_time_ = 0.0;
+    match_fail_count_ = 0;
+    initial_pose_set_ = false;
+    summary.success = true;
+    evidence_ever_localized_ = true;
+    if (match_failure_recorder_) match_failure_recorder_->ObserveTracking(true);
+    summary.relocalization_accepted = true;
+    summary.relocalization_reason = "accepted";
+    last_match_stats_ = summary;
+    const int accepted_confirmation_count = summary.relocalization_confirmation_count;
+    pending_relocalization_ = PendingRelocalization{};
+    relocalization_hypotheses_.clear();
+    if (global_relocalizer_) global_relocalizer_->ResetQuery();
+    LOG(INFO) << "GLOBAL_RELOCALIZATION[" << relocalization_backend_name_
+              << "] event=LOC_RELOCALIZATION_ACCEPTED 全局重定位已接受 candidate=" << summary.relocalization_candidate_id
+              << ", query_frames=" << summary.relocalization_query_submap_size
+              << ", confirmations=" << accepted_confirmation_count
+              << ", confirmation_source=fresh_retrieval"
+              << ", retrieval score=" << summary.relocalization_score
+              << ", refinement_backend="
+              << options_.relocalization_refinement_backend_
+              << ", refinement_score=" << refinement_score
+              << ", overlap=" << summary.map_overlap_ratio
+              << ", interval=" << confirmation_interval
+              << ", pose=" << current_abs_pose_.translation().transpose();
+    std::ostringstream message;
+    message << "全局重定位已接受，已请求重置 PGO: candidate="
+            << summary.relocalization_candidate_id
+            << ", confirmations=" << accepted_confirmation_count
+            << ", retrieval_score=" << summary.relocalization_score
+            << ", refinement_backend="
+            << options_.relocalization_refinement_backend_
+            << ", refinement_score=" << refinement_score
+            << ", overlap=" << summary.map_overlap_ratio;
+    debug_event::Emit(message.str());
+    relocalization_event_active_ = false;
+    return true;
+}
+
 bool LidarLoc::TryGlobalRelocalization(const CloudPtr& input) {
     overlap_observer_.ResetContinuity();
     RefreshRelocalizationConfirmation();
     // 阶段 1：取得待确认或新检索候选。
-    if (!global_relocalizer_ || !global_relocalizer_->IsReady() ||
-        !current_lo_pose_set_) {
+    if (relocalization_channel_ && (!lio_confirmation_healthy_.load() ||
+            worker_generation_ != lio_health_generation_.load() || !current_lo_pose_set_)) {
+        relocalization_channel_.reset();
+    }
+    if (!RelocalizationReady() || !current_lo_pose_set_) {
         auto evidence = MakeFailureEvidence(input, MatchStats{},
             diagnostics::MatchFailureRecorder::Stage::kUnavailable,
             !current_lo_pose_set_ ? "lio_pose_unavailable" : "global_backend_unavailable", 1,
@@ -1080,6 +1174,7 @@ bool LidarLoc::TryGlobalRelocalization(const CloudPtr& input) {
         !lio_confirmation_healthy_.load()) return false;
     last_relocalization_attempt_timestamp_ = current_timestamp_;
     const auto attempt_health_generation = lio_health_generation_.load();
+    if (remote_ready_) return RunIsolatedAttempt(input, attempt_health_generation);
     const auto attempt_begin = std::chrono::steady_clock::now();
     auto result = global_relocalizer_->AddFrame(input, current_lo_pose_, current_timestamp_);
     if (!result) return false;
@@ -1546,67 +1641,15 @@ bool LidarLoc::TryGlobalRelocalization(const CloudPtr& input) {
             relocalization_hypotheses_.clear();
             return defer("lio_health_changed");
         }
-        // 阶段 6：提交接受的地图位姿。
-        loc_inited_ = true;
-        current_abs_pose_ = refined_pose;
-        last_abs_pose_ = refined_pose;
-        // [loc-confirmation-commit]
-        last_abs_pose_set_ = true;
-        current_score_ = refinement_score;
-        map_height_ = refined_pose.translation().z();
-        localization_result_.timestamp_ = current_timestamp_;
-        localization_result_.confidence_ = refinement_score;
-        localization_result_.pose_ = refined_pose;
-        localization_result_.lidar_match_stamp_ = current_timestamp_;
-        localization_result_.lidar_match_started_steady_ns_ = current_match_started_steady_ns_;
-        localization_result_.lidar_loc_valid_ = true;
-        localization_result_.status_ = LocalizationStatus::GOOD;
-        if (current_lo_pose_set_) {
-            last_lo_pose_ = current_lo_pose_;
-            last_lo_pose_set_ = true;
+        if (worker_mode_) {
+            // 子进程只能发回候选，提交、状态切换和 PGO 重置均由主进程负责。
+            last_match_stats_ = summary;
+            current_abs_pose_ = refined_pose;
+            current_score_ = refinement_score;
+            worker_interval_ = confirmation_interval;
+            return true;
         }
-        if (current_dr_pose_set_) {
-            last_dr_pose_ = current_dr_pose_;
-            last_dr_pose_set_ = true;
-        }
-        fp_init_fail_pose_vec_.clear();
-        fp_last_tried_time_ = 0.0;
-        match_fail_count_ = 0;
-        initial_pose_set_ = false;
-        summary.success = true;
-        evidence_ever_localized_ = true;
-        if (match_failure_recorder_) match_failure_recorder_->ObserveTracking(true);
-        summary.relocalization_accepted = true;
-        summary.relocalization_reason = "accepted";
-        last_match_stats_ = summary;
-        const int accepted_confirmation_count = confirmation_count;
-        pending_relocalization_ = PendingRelocalization{};
-        relocalization_hypotheses_.clear();
-        global_relocalizer_->ResetQuery();
-        LOG(INFO) << "GLOBAL_RELOCALIZATION[" << relocalization_backend_name_
-                  << "] event=LOC_RELOCALIZATION_ACCEPTED 全局重定位已接受 candidate=" << candidate.candidate_id
-                  << ", query_frames=" << candidate.query_submap_size
-                  << ", confirmations=" << accepted_confirmation_count
-                  << ", confirmation_source=fresh_retrieval"
-                  << ", retrieval score=" << candidate.score
-                  << ", refinement_backend="
-                  << options_.relocalization_refinement_backend_
-                  << ", refinement_score=" << refinement_score
-                  << ", overlap=" << summary.map_overlap_ratio
-                  << ", interval=" << confirmation_interval
-                  << ", pose=" << current_abs_pose_.translation().transpose();
-        std::ostringstream message;
-        message << "全局重定位已接受，已请求重置 PGO: candidate="
-                << candidate.candidate_id
-                << ", confirmations=" << accepted_confirmation_count
-                << ", retrieval_score=" << candidate.score
-                << ", refinement_backend="
-                << options_.relocalization_refinement_backend_
-                << ", refinement_score=" << refinement_score
-                << ", overlap=" << summary.map_overlap_ratio;
-        debug_event::Emit(message.str());
-        relocalization_event_active_ = false;
-        return true;
+        return CommitRelocalization(refined_pose, refinement_score, summary, confirmation_interval);
     }
 
     // 阶段 7：记录候选全部失败。
@@ -1980,6 +2023,7 @@ void LidarLoc::UpdateMapThread() {
 
 void LidarLoc::SetInitialPose(SE3 init_pose) {
     UL lock(initial_pose_mutex_);
+    relocalization_channel_.reset();
     overlap_reset_requested_.store(true);
     confirmation_reset_requested_.store(true);
     loc_inited_ = false;
@@ -1993,6 +2037,7 @@ void LidarLoc::SetInitialPose(SE3 init_pose) {
 
 void LidarLoc::RequestGlobalRelocalization() {
     UL lock(initial_pose_mutex_);
+    relocalization_channel_.reset();
     overlap_reset_requested_.store(true);
     loc_inited_ = false;
     if (match_failure_recorder_) match_failure_recorder_->ObserveTracking(false);
@@ -2144,6 +2189,7 @@ void LidarLoc::Align(const CloudPtr& input) {
 
         profiling::Stopwatch relocalization_profile_timer(
             profiling::ComputeProfilingEnabled());
+        if (remote_ready_ && loc_inited_) return;  // 功能点已成功，无需启动全局检索。
         const bool relocalization_complete = TryGlobalRelocalization(input);
         frame_profiling_.relocalization_poll = relocalization_profile_timer.Stop();
         if (relocalization_complete) return;
@@ -2437,11 +2483,11 @@ void LidarLoc::Align(const CloudPtr& input) {
         ++match_fail_count_;
         // 拒绝 NDT 结果后退回激光里程计初值，必要时启动全局重定位。
         current_pose_esti = guess_from_lo;
-        if (global_relocalizer_ && global_relocalizer_->IsReady() &&
+        if (RelocalizationReady() &&
             match_fail_count_ >= options_.relocalization_lost_frame_threshold_) {
             overlap_observer_.ResetContinuity();
             loc_inited_ = false;
-            global_relocalizer_->ResetQuery();
+            if (global_relocalizer_) global_relocalizer_->ResetQuery();
             pending_relocalization_ = PendingRelocalization{};
             relocalization_hypotheses_.clear();
             LOG(WARNING) << "GLOBAL_RELOCALIZATION[" << relocalization_backend_name_
@@ -2832,6 +2878,7 @@ bool LidarLoc::AssignDRPose(double timestamp) {
 }
 
 void LidarLoc::Finish() {
+    relocalization_channel_.reset();
     if (map_) {
         LOG(INFO) << "event=LOC_MAP_SAVING 正在保存地图";
         update_map_quit_ = true;

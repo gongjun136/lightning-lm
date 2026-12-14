@@ -17,7 +17,7 @@ LAUNCH_TIMEOUT = float(os.environ.get("LIGHTNING_TEST_LAUNCH_TIMEOUT_SEC", "30")
 class LauncherFailureTest(unittest.TestCase):
     def run_launcher(self, probe_exit, algorithm_exit, fixed_map_transform=None, missing_manifest=False,
                      aligned_map=False, record_bag=False, can=True, tf=False, imu_override=None,
-                     run_mode='production', compute_profile=None, legacy_profile=False):
+                     run_mode='production', compute_profile=None, legacy_profile=False, dual_core=None, ndt=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "setup.bash").write_text(":\n")
@@ -109,6 +109,10 @@ exit 91
                 "SANY_RECORD_BAG": '1' if record_bag else '0',
                 "SANY_ENABLE_CAN_OBSERVATION": '1' if can else '0',
             })
+            if dual_core is not None:
+                env['LIGHTNING_LM_ORIN_DUAL_CORE'] = str(dual_core)
+            if ndt is not None:
+                env['LIGHTNING_LM_NDT_THREADS'] = str(ndt)
             if compute_profile is not None:
                 env['LIGHTNING_LM_COMPUTE_PROFILE'] = str(compute_profile)
             if imu_override is not None:
@@ -131,6 +135,18 @@ exit 91
         self.assertIn("logs/input_check.log", result.stderr)
         self.assertIn("mock input delivery check", files["logs/input_check.log"])
         self.assertNotIn("logs/run_loc_online.stderr.log", files)
+
+    def test_invalid_dual_core_profile_cannot_start_localization(self):
+        result, files = self.run_launcher(0, 0, dual_core=2)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('LIGHTNING_LM_ORIN_DUAL_CORE', result.stderr)
+        self.assertNotIn('logs/run_loc_online.stderr.log', files)
+
+    def test_dual_core_rejects_oversized_ndt_before_launch(self):
+        result, files = self.run_launcher(0, 0, dual_core=1, ndt=3)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('LIGHTNING_LM_NDT_THREADS', result.stderr)
+        self.assertNotIn('logs/run_loc_online.stderr.log', files)
 
     def test_algorithm_exit_code_and_logs_are_preserved(self):
         result, files = self.run_launcher(0, 23)

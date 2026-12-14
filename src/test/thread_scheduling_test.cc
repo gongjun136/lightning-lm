@@ -23,13 +23,89 @@ void Require(bool condition, const char* message) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     using lightning::threading::ConfigureCurrentThread;
     using lightning::threading::FormatCpuList;
     using lightning::threading::ParseCpuList;
 
     std::vector<int> cpus;
     std::string error;
+    using namespace lightning::threading;
+    Require(ValidateDualCoreRoles({11}, {10}, {11}, {11}, &error), "双核分工错误");
+    Require(!ValidateDualCoreRoles({9, 11}, {10}, {11}, {11}, &error), "后台线程越界");
+    Require(!ValidateDualCoreRoles({11}, {10, 11}, {11}, {11}, &error), "传感器线程未隔离");
+    Require(!ValidateDualCoreRoles({11}, {10}, {10}, {11}, &error), "输出线程误用传感器核");
+    Require(!ValidateDualCoreRoles({11}, {10}, {11}, {10}, &error), "执行器误用传感器核");
+    Require(!CheckEffectiveCpuset("invalid", &error), "不能接受错误的控制组");
+    if (argc == 2 && (std::string(argv[1]) == "--dual-core" || std::string(argv[1]) == "--dual-ndt")) {
+        const int ndt = std::string(argv[1]) == "--dual-ndt" ? 2 : 1;
+        // 在真正的 10-11 cpuset 中运行此项，普通 CTest 不依赖管理员权限。
+        setenv("LIGHTNING_LM_ORIN_DUAL_CORE", "1", 1);
+        setenv("LIGHTNING_LM_BACKGROUND_CPUS", "11", 1);
+        setenv("LIGHTNING_LM_SENSOR_CPUS", "10", 1);
+        setenv("LIGHTNING_LM_OUTPUT_CPUS", "11", 1);
+        setenv("LIGHTNING_LM_EXECUTOR_CPUS", "11", 1);
+        setenv("LIGHTNING_LM_LIO_THREADS", "1", 1);
+        setenv("LIGHTNING_LM_NDT_THREADS", "4", 1);
+        Require(!InitializeOnlineThreadPolicy(&error), "双核模式禁止四线程 NDT");
+        setenv("LIGHTNING_LM_NDT_THREADS", ndt == 2 ? "2" : "1", 1);
+        setenv("LIGHTNING_LM_LIO_THREADS", "2", 1);
+        Require(!InitializeOnlineThreadPolicy(&error), "双核模式禁止多线程 LIO");
+        setenv("LIGHTNING_LM_LIO_THREADS", "1", 1);
+        error.clear();
+        if (!InitializeOnlineThreadPolicy(&error)) throw std::runtime_error(error);
+        Require(DualCoreTracking(), "双核模式未生效");
+        Require(DualCoreNdtThreads() == ndt, "NDT 线程数错误");
+        auto expect = [](int cpu) {
+            cpu_set_t mask;
+            Require(!sched_getaffinity(0, sizeof(mask), &mask) &&
+                    CPU_COUNT(&mask) == 1 && CPU_ISSET(cpu, &mask), "线程实际亲和性错误");
+        };
+        expect(11);
+        std::thread sensor([&] {
+            expect(11);
+            ApplyOnlineThreadRole(OnlineThreadRole::kSensor, "loc_sensor");
+            expect(10);
+            std::thread inherited([&] {
+                expect(10);
+                cpu_set_t outside;
+                CPU_ZERO(&outside);
+                CPU_SET(9, &outside);
+                Require(sched_setaffinity(0, sizeof(outside), &outside) < 0, "子线程越过控制组");
+                expect(10);
+            });
+            inherited.join();
+        });
+        std::thread match([&] {
+            ConfigureMatchThread();
+            expect(11);
+            Require(getpriority(PRIO_PROCESS, 0) >= 5, "匹配线程优先级错误");
+            for (int pass = 0; pass < 3; ++pass) {
+                int checked = 0;
+                #pragma omp parallel num_threads(ndt) reduction(+:checked)
+                {
+                    cpu_set_t mask;
+                    char name[16]{};
+                    const bool helper = omp_get_thread_num() != 0;
+                    if (ConfigureNdtTeamMember() && omp_get_num_threads() == ndt &&
+                        !sched_getaffinity(0, sizeof(mask), &mask) && CPU_COUNT(&mask) == 1 &&
+                        CPU_ISSET(helper ? 10 : 11, &mask) && getpriority(PRIO_PROCESS, 0) >= 5 &&
+                        !pthread_getname_np(pthread_self(), name, sizeof(name)) &&
+                        std::string(name) == (helper ? "loc_ndt_worker" : "loc_match")) ++checked;
+                }
+                Require(checked == ndt, "NDT 工作组数量、优先级或绑核不符");
+            }
+            if (ndt == 2) Require(!ConfigureNdtTeamMember(), "不能接受缩成单线程的计算组");
+        });
+        std::thread output([&] {
+            ApplyOnlineThreadRole(OnlineThreadRole::kOutput, "loc_output");
+            expect(11);
+        });
+        ApplyOnlineThreadRole(OnlineThreadRole::kExecutor, "loc_executor");
+        expect(11);
+        sensor.join(); match.join(); output.join();
+        return 0;
+    }
     Require(ParseCpuList("1-3,5,3", cpus, &error), "valid CPU list parses");
     Require(cpus == std::vector<int>({1, 2, 3, 5}),
             "CPU list is expanded, sorted and deduplicated");

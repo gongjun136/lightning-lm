@@ -151,6 +151,8 @@ def find_processes(proc=PROC):
             if Path(exe).name != 'run_loc_online':
                 continue  # excludes ros2 run, taskset, shells and this analyzer
             args = (entry / 'cmdline').read_bytes().decode(errors='replace').split('\0')
+            if '--relocalization-worker' in args:
+                continue  # 子进程复用同一可执行文件，不是第二个在线实例。
             cwd = Path(os.readlink(entry / 'cwd'))
             def resolved(flag):
                 value = argument(args, flag)
@@ -618,6 +620,8 @@ def log_rows(path, budget, warnings, reference=None, context=None,
                     config.update(fields(line))
                 if 'LOCALIZATION_DIAGNOSTIC_BUILD' in line:
                     config['_build'] = fields(line)
+                if 'event=LOC_DUAL_CORE ' in line:
+                    config['_tracking_affinity'] = dict(re.findall(r'([A-Za-z_]\w*)=([^\s,]+)', line))
                 if 'event=LOC_MAP_CONSISTENCY_CONFIG ' in line:
                     config['_map_overlap_policy'] = dict(re.findall(r'([A-Za-z_]\w*)=([^\s,]+)', line))
                 if 'event=LOC_TUM_RECORDING ' in line:
@@ -1676,7 +1680,9 @@ def relocalization_acceptance_report(context):
     """确认与暂缓只按显式记录解释，不把候选收敛当作接受或位姿真值。"""
     codes = ('LOC_RELOCALIZATION_DECISION_DEFERRED', 'LOC_RELOCALIZATION_CONFIRMATION_RESET',
              'LOC_RELOCALIZATION_TRUNCATED', 'LOC_RELOCALIZATION_HYPOTHESIS', 'LOC_RELOCALIZATION_COMPARISON',
-             'LOC_RELOCALIZATION_CONFIRMING', 'LOC_RELOCALIZATION_ACCEPTED')
+             'LOC_RELOCALIZATION_CONFIRMING', 'LOC_RELOCALIZATION_ACCEPTED',
+             'LOC_RELOCALIZATION_WORKER_FAILED', 'LOC_RELOCALIZATION_WORKER_START',
+             'LOC_RELOCALIZATION_WORKER_READY')
     records = []
     for clue in context:
         text = clue.get('text', '')
@@ -1962,6 +1968,7 @@ def analyze(path, process, selection, warnings, log_mb=32, bag_mb=128):
                 relocalization_acceptance=relocalization_acceptance_report(context),
                 lio_point_budget_policy=dict(logged_limits.get('_lio_point_budget_policy', {})),
                 overlap_observations=overlap_observation_report(logged_limits.get('_map_overlap_policy', {}), context, run, process),
+                tracking_affinity=logged_limits.get('_tracking_affinity', {}),
                 compute_profile=compute_profile, input_timing=input_timing, motion_evidence=motion_evidence(latest),
                 trajectory_recording=dict(logged_limits.get('_trajectory', {}),
                                           final=logged_limits.get('_trajectory_final', {})),
@@ -1999,6 +2006,8 @@ def render(report, color=False, all_events=False):
         p = report['process']
         lines.append(f'定位: PID {p["pid"]}, 线程名 {p["comm"]}, exe={p["exe"]}')
     lines.append(f'检查器调度: {report.get("scheduling", {})}')
+    if report.get('tracking_affinity'):
+        lines.append('定位双核配置记录 ' + str(report['tracking_affinity']))
     profile = report.get('compute_profile', {})
     if profile and profile.get('status') != 'legacy_unverified':
         lines.append('逐帧性能采样: ' + profile['status'] + '；文件=' + str(Path(report['resolved_run']) / profile['path']))
