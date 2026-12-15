@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SANY LiDAR localization: defaults, input checks, optional recording/diagnostics,
 # C++ run_loc_online launch, and process-group cleanup in one entry point.
-# Field entry: ${SANY_WS}/run.sh; development: bash scripts/run_sany_lidar_loc.sh [run_name].
+# 现场入口 ${SANY_WS}/run_loc.sh，开发入口 bash scripts/run_sany_lidar_loc.sh [run_name]。
 # production/diagnostic controls overhead; it does not change the localization algorithm.
 # 看门狗只采集快照，定位算法负责重定位与恢复。
 # Detailed guide: docs/getting_started/shell_script_guide.md (SANY LiDAR section).
@@ -16,9 +16,10 @@ trap 'status=$?; printf "ERROR: localization launcher failed (exit=%s, line=%s):
 # [sany-lidar-field-defaults]
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-42}"
 
-WS="${LIGHTNING_LM_WS:-/home/nvidia/project/gj_ws}"
-REPO="${LIGHTNING_LM_REPO_DIR:-${WS}/lightning-lm}"
-MAP_DIR="${WS}/maps/sany_4lidar_20260811_a4defa3_solid"
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+WS="${LIGHTNING_LM_WS:-${SANY_WS:-$(dirname -- "$script_dir")}}"
+REPO="${LIGHTNING_LM_REPO_DIR:-$(dirname -- "$script_dir")}"
+MAP_DIR="${WS}/maps/current"
 
 export LIGHTNING_LM_INSTALL_SETUP="${LIGHTNING_LM_INSTALL_SETUP:-${REPO}/install/setup.bash}"
 export SANY_MAP_PATH="${SANY_MAP_PATH:-${MAP_DIR}}"
@@ -33,7 +34,6 @@ export SANY_ENABLE_POSE_VEL_WATCHDOG="${SANY_ENABLE_POSE_VEL_WATCHDOG:-0}"
 export LIGHTNING_LM_RUN_MODE="${LIGHTNING_LM_RUN_MODE:-diagnostic}"
 export LIGHTNING_LM_LIO_THREADS="${LIGHTNING_LM_LIO_THREADS:-1}"
 # [sany-lidar-field-defaults]
-script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_dir="${REPO}"
 ros_setup="${LIGHTNING_LM_ROS_SETUP:-/opt/ros/humble/setup.bash}"
 install_setup="${LIGHTNING_LM_INSTALL_SETUP:-${repo_dir}/install/setup.bash}"
@@ -41,7 +41,7 @@ default_config_path="${repo_dir}/config/sany/localization.yaml"
 # [sany-lidar-runtime-settings]
 config_path="${LIGHTNING_LM_CONFIG:-${default_config_path}}"
 map_path="${SANY_MAP_PATH:-}"
-out_root="${LIGHTNING_LM_OUT_ROOT:-/home/nvidia/project/gj_ws/runs}"
+out_root="$LIGHTNING_LM_OUT_ROOT"
 run_name="${1:-sany_lidar_$(date +%Y%m%d_%H%M%S)}"
 # [sany-lidar-runtime-settings]
 qos_file="${SANY_RECORD_QOS_FILE:-${script_dir}/config/sany_localization_record_qos.yaml}"
@@ -80,11 +80,9 @@ compute_profile="${LIGHTNING_LM_COMPUTE_PROFILE:-${default_compute_profile}}"
 reduce_nonessential_overhead="${LIGHTNING_LM_REDUCE_NONESSENTIAL_OVERHEAD:-${default_reduce_nonessential_overhead}}"
 dual_core="${LIGHTNING_LM_ORIN_DUAL_CORE:-0}"
 if [[ "$dual_core" == 1 ]]; then
-  export LIGHTNING_LM_CPU_AFFINITY=10-11 LIGHTNING_LM_BACKGROUND_CPUS=11
-  export LIGHTNING_LM_SENSOR_CPUS=10 LIGHTNING_LM_OUTPUT_CPUS=11 LIGHTNING_LM_EXECUTOR_CPUS=11
-  export LIGHTNING_LM_LIO_MATCH_THREADS="${LIGHTNING_LM_LIO_MATCH_THREADS:-2}"
-  export LIGHTNING_LM_LIO_THREADS=1 LIGHTNING_LM_NDT_THREADS="${LIGHTNING_LM_NDT_THREADS:-2}" LIGHTNING_LM_SOLID_CPU_AFFINITY=0-9
-  export OMP_NUM_THREADS=1 OMP_DYNAMIC=false OMP_PROC_BIND=false OMP_WAIT_POLICY=PASSIVE OPENBLAS_NUM_THREADS=1
+  export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+  export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
+  source "$repo_dir/config/sany/orin_cpu_roles.bash"
 fi
 cpu_affinity="${LIGHTNING_LM_CPU_AFFINITY:-}"
 resource_profile="${LIGHTNING_LM_RESOURCE_PROFILE:-${default_resource_profile}}"
@@ -96,7 +94,7 @@ usage() {
   cat <<'EOF'
 Usage:
   Read-only diagnosis: bash scripts/run_sany_lidar_loc.sh --diagnose [path] [--color auto|always|never] [--json]
-  Field operation: bash "${SANY_WS}/run.sh"
+  现场启动请使用 "${SANY_WS}/run_loc.sh"
   Development:
   LIGHTNING_LM_CONFIG=/absolute/config.yaml \
   SANY_MAP_PATH=/absolute/map/path \
@@ -109,8 +107,7 @@ Required before launch:
      are used when CAN observation is enabled. Missing CAN does not block startup.
 
 Useful environment variables:
-  SANY_MAP_PATH              Absolute map path; field entry must select the released map
-                              (legacy fallback: $LIGHTNING_LM_WS/maps/sany_4lidar_20260811_a4defa3_solid)
+  SANY_MAP_PATH              地图绝对路径，现场默认使用 $SANY_WS/maps/current
   LIGHTNING_LM_CONFIG         Override the bundled localization YAML
   LIGHTNING_LM_ROS_SETUP      ROS setup (default: /opt/ros/humble/setup.bash)
   SANY_VEHICLE_CONFIG        VIN/LIDAR YAML (default: /opt/conf/vehicle_config.yaml)
@@ -130,10 +127,10 @@ Useful environment variables:
   SANY_WHEEL_SPEED_TOPIC      Motor-speed topic (default: /SpeThrCAN4_topic)
   SANY_IMU_TOPIC              If set, must match the resolved primary IMU in YAML
   LIGHTNING_LM_WS             Workspace path used by legacy fallback defaults
-  LIGHTNING_LM_REPO_DIR       Repository path (default: $LIGHTNING_LM_WS/lightning-lm)
+  LIGHTNING_LM_REPO_DIR       运行目录，默认使用本脚本所在目录的上级目录
   ROS_DOMAIN_ID              ROS domain (default: 42)
   LIGHTNING_LM_RUN_MODE       diagnostic or production (default: diagnostic;
-                              ${SANY_WS}/run.sh selects the field release preset)
+                              ${SANY_WS}/run_loc.sh 使用站点配置)
   LIGHTNING_LM_COMPUTE_PROFILE
                               Full per-frame timing in results/compute_profile.log: 1=yes, 0=no
                               (mode default: diagnostic=1, production=0; explicit overrides win)
@@ -307,7 +304,7 @@ scope=()
 if [[ "$dual_core" == 1 ]]; then
   scope=(/usr/bin/systemd-run --user --scope --quiet --no-ask-password)
   # 启动前分别探测两个独立的 scope，防止不支持 cpuset 时静默放宽限制。
-  for mask in 10-11 0-9; do
+  for mask in "$cpu_affinity" "$LIGHTNING_LM_SOLID_CPU_AFFINITY"; do
     timeout 10s "${scope[@]}" "--property=AllowedCPUs=$mask" /usr/bin/taskset -c "$mask" \
       /bin/bash -c 'group=$(sed -n "s/^0:://p" /proc/self/cgroup)
         [[ -n "$group" && "$(cat "/sys/fs/cgroup$group/cpuset.cpus.effective")" == "$1" ]]' _ "$mask" ||
@@ -347,6 +344,14 @@ if [[ "${record_bag}" == "1" ]]; then
   required_kb=$((min_free_gb * 1024 * 1024))
   ((available_kb >= required_kb)) || fail "less than ${min_free_gb} GiB free under ${out_root}"
 fi
+# 轮转器持有同一父目录锁，创建目录到取得本次运行锁之间没有可删除的窗口。
+exec {runs_fd}<"$out_root"
+flock -x "$runs_fd"
+mkdir -- "$run_dir"
+exec {run_fd}>"$run_dir/.run.lock"
+flock -x "$run_fd"
+printf '%s\n' "$$" >&"$run_fd"
+exec {runs_fd}<&-
 mkdir -p "${run_dir}/logs" "${run_dir}/snapshots" "${run_dir}/results"
 unset LIGHTNING_LM_COMPUTE_PROFILE_PATH
 if [[ "${compute_profile}" == "1" ]]; then
@@ -675,7 +680,12 @@ wait_for_inputs || fail "required sensor deliveries are unavailable; see ${run_d
   echo "primary_imu_topic=${imu_topic}"
   echo "recorded_imu_topics=${record_imu_topics[*]:-<disabled>}"
   echo "recorded_topics=${record_topics[*]:-<disabled>}"
-  if [[ -f "${repo_dir}/../proof/commit" && ! -e "${repo_dir}/.git" ]]; then
+  if [[ ! -e "${repo_dir}/.git" && -r "${repo_dir}/release_meta.env" ]]; then
+    meta_commit="$(awk -F= '$1=="LIGHTNING_GIT_COMMIT"{print $2; exit}' "${repo_dir}/release_meta.env")"
+    echo "git_commit=${meta_commit:-unavailable}"
+  elif [[ ! -e "${repo_dir}/.git" && -f "${repo_dir}/../../../../proof/commit" ]]; then
+    echo "git_commit=$(<"${repo_dir}/../../../../proof/commit")"
+  elif [[ ! -e "${repo_dir}/.git" && -f "${repo_dir}/../proof/commit" ]]; then
     echo "git_commit=$(<"${repo_dir}/../proof/commit")"
   else
     echo "git_commit=$(git -C "${repo_dir}" rev-parse HEAD 2>/dev/null || echo unavailable)"
@@ -755,7 +765,7 @@ fi
 # [sany-lidar-launch-localization]
 algorithm_launcher=()
 if [[ "$dual_core" == 1 ]]; then
-  algorithm_launcher+=("${scope[@]}" --property=AllowedCPUs=10-11)
+  algorithm_launcher+=("${scope[@]}" "--property=AllowedCPUs=$cpu_affinity")
 fi
 if [[ -n "${cpu_affinity}" ]]; then
   algorithm_launcher+=(taskset --cpu-list "${cpu_affinity}")

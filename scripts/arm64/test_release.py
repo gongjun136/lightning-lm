@@ -3,12 +3,14 @@
 from pathlib import Path
 import hashlib
 import io
+import os
 import runpy
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 VERIFIER = HERE / "verify-arm64-temp.py"
@@ -30,7 +32,8 @@ class ReleaseTests(unittest.TestCase):
         check = verify["member_path"]
         self.assertEqual(str(check(tarfile.TarInfo("proof/commit"))), "proof/commit")
         for name in ("../x", "site/../../x", "tests//x", "site/./x", "tests/a\nb", "/tmp/escape",
-                     "runtime/.git/config", "install/lib/libcrypto.so.3", "install/lib/libssl.so.3"):
+                     "site/localization.yaml", "run_loc.sh", "manifest.json/x", "runtime/scripts/run_sany_lidar_loc.sh",
+                     "install/.git/config", "install/lib/libcrypto.so.3", "install/lib/libssl.so.3"):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 check(tarfile.TarInfo(name))
         for kind in (tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.FIFOTYPE, tarfile.CHRTYPE):
@@ -40,7 +43,8 @@ class ReleaseTests(unittest.TestCase):
                 check(item)
 
     def test_hash_before_unpack_and_duplicate_file(self):
-        with tempfile.TemporaryDirectory(dir="/tmp") as d:
+        with tempfile.TemporaryDirectory() as d, patch.dict(
+                verify["unpack"].__globals__, SCRATCH_ROOT=Path(d)):
             root = Path(d) / "unpacked"
             root.mkdir()
             archive = Path(d) / "candidate.tgz"
@@ -55,6 +59,51 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify["unpack"](archive, hashlib.sha256(archive.read_bytes()).hexdigest(), root)
             self.assertEqual((root / "proof/commit").read_bytes(), b"one")
+
+    def test_archive_modes(self):
+        share = "install/lightning_lm/share/lightning_lm/"
+        for path, kind, mode in (("install", tarfile.DIRTYPE, 0o755),
+                                 (share + "scripts/run_sany_ins_only.sh", tarfile.REGTYPE, 0o755),
+                                 (share + "deploy/run_loc.sh", tarfile.REGTYPE, 0o755),
+                                 ("tests/imu_qos_test", tarfile.REGTYPE, 0o755),
+                                 ("manifest.json", tarfile.REGTYPE, 0o644)):
+            member = tarfile.TarInfo(path)
+            member.type, member.mode = kind, mode
+            self.assertEqual(str(verify["member_path"](member)), path)
+            for bad in (0o750, 0o640, 0o777, 0o4755, 0o644 if mode == 0o755 else 0o755):
+                member.mode = bad
+                with self.subTest(path=path, mode=bad), self.assertRaises(ValueError):
+                    verify["member_path"](member)
+
+    def test_elf_allows_share_runtime_assets_only_inside_install(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, BUILD_ROOT=tmp):
+                allowed = runpy.run_path(str(HERE / "elf.py"))["allowed"]
+        share = Path("lightning_lm/share/lightning_lm")
+        for rel in (share / "config/sany/localization.yaml",
+                    share / "scripts/run_sany_lidar_loc.sh",
+                    share / "scripts/diagnose_contract.json",
+                    share / "scripts/rotate_runs.py",
+                    share / "deploy/run_loc.sh",
+                    share / "deploy/env.bash",
+                    share / "release_meta.env"):
+            with self.subTest(rel=rel):
+                self.assertTrue(allowed(rel))
+        for bad in (share / "scripts/foo.pyc", share / "config/extra.pcd", Path("lightning_lm/include/a.h")):
+            with self.subTest(bad=bad):
+                self.assertFalse(allowed(bad))
+
+    def test_stage_contract(self):
+        entry = HERE / "arm-release.sh"
+        help_text = subprocess.check_output(["bash", entry, "--help"], text=True)
+        self.assertIn("stage  <GitHub完整SHA> <本机测试证据目录>", help_text)
+        self.assertNotIn("/home/nvidia", help_text)
+        legacy = subprocess.run(["bash", entry, "stage", "0" * 40, "/old", "map", "proof"],
+                                capture_output=True, text=True)
+        self.assertNotEqual(legacy.returncode, 0)
+        self.assertIn("stage 需要", legacy.stderr)
+        for name in ("stage.py", "elf.py", "verify-arm64-temp.py"):
+            compile((HERE / name).read_bytes(), name, "exec")
 
     def test_foreign_overlay_rejected(self):
         install = Path("/tmp/example/install")

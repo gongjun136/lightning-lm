@@ -26,7 +26,10 @@ R::Pose Pose(double x = 0) { return {1,0,0,x,0,1,0,0,0,0,1,0,0,0,0,1}; }
 std::int64_t Wall() { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count(); }
 struct Fixture {
     fs::path root;
-    Fixture() { char path[] = "/tmp/lightning_match_failure.XXXXXX"; const auto p = mkdtemp(path); Check(p,"mkdtemp"); root = p; }
+    Fixture() {
+        auto path = (fs::temp_directory_path() / "lightning_match_failure.XXXXXX").string();
+        const auto p = mkdtemp(path.data()); Check(p,"mkdtemp"); root = p;
+    }
     ~Fixture() { std::error_code ec; fs::remove_all(root,ec); }
 };
 R::Options Options() {
@@ -120,6 +123,18 @@ fs::path ExactSelection(const fs::path& root, bool numerical_failure = false) {
 }
 
 void ProtectionAndRetention() {
+    Check(R::Options{}.disk_mb == 0, "匹配快照默认应不设单次运行目录配额");
+    {
+        Fixture uf; auto uctx = Context(uf.root); auto uo = Options(); uo.disk_mb = 0; uo.event_mb = 1;
+        const fs::path uarch(uctx.directory); FakeOwned(uarch, "match_failure_existing", Wall(), 2 * MiB);
+        Cloud cloud{{0,0,0,0},{.1f,0,0,0}};
+        R recorder(uo, uctx, View(cloud)); Check(recorder.Start(), "不限配额匹配测试启动失败");
+        Check(recorder.Capture(View(cloud), Frame(cloud)), "不限配额匹配测试入队失败");
+        recorder.Stop();
+        Check(recorder.GetStats().saved == 1 && recorder.GetStats().rejected_disk == 0 &&
+              fs::exists(uarch / "match_failure_existing/data"),
+              "不限配额模式下不应拒收新快照或误删旧证据");
+    }
     Fixture f; auto context=Context(f.root); auto options=Options(); options.disk_mb=options.event_mb=1;
     const fs::path archive(context.directory); FakeOwned(archive,"match_failure_protected",Wall(),MiB);
     Cloud cloud{{0,0,0,0},{.1f,0,0,0}};
@@ -131,6 +146,14 @@ void ProtectionAndRetention() {
     }
     const auto old=Wall()-8LL*86400*1000000000LL;
     std::ofstream(archive/"match_failure_protected/captured_wall_ns")<<old;
+    std::ofstream(archive/"match_failure_protected/.keep")<<"保留";
+    {
+        R recorder(options,context,View(cloud)); Check(recorder.Start(),"保留标记测试启动失败");
+        Check(recorder.Capture(View(cloud),Frame(cloud)),"保留标记测试入队失败"); recorder.Stop();
+        Check(recorder.GetStats().rejected_disk==1 && fs::exists(archive/"match_failure_protected/data"),
+              "误删标记保留的过期证据");
+    }
+    fs::remove(archive/"match_failure_protected/.keep");
     fs::create_directories(archive/"foreign"); std::ofstream(archive/"foreign/keep")<<"user evidence";
     const auto external=f.root/"external"; fs::create_directories(external); std::ofstream(external/"keep")<<"outside";
     fs::create_directory_symlink(external,archive/"match_failure_symlink");

@@ -33,8 +33,8 @@ class IncidentRecorder {
         double input_timeout_seconds = .5, cooldown_seconds = 10;
         double write_mb_per_second = 20;
         std::uint64_t memory_mb = 2048, max_message_mb = 64, event_mb = 2048;
-        std::uint64_t disk_mb = 8192, min_free_mb = 2048, segment_mb = 32;
-        unsigned max_events = 10;
+        std::uint64_t disk_mb = 0, min_free_mb = 2048, segment_mb = 32;
+        unsigned max_events = 0;
         static Options FromYaml(const YAML::Node& node);
         void Validate() const;
     };
@@ -76,6 +76,7 @@ class IncidentRecorder {
         std::uint64_t held_bytes = 0, peak_bytes = 0, received = 0, admitted = 0;
         std::uint64_t dropped_busy = 0, dropped_budget = 0, dropped_oversize = 0;
         std::uint64_t events = 0, merged = 0, suppressed = 0, writer_errors = 0, written = 0;
+        std::uint64_t rejected_disk = 0;
     };
     using Serializer = std::function<std::shared_ptr<rclcpp::SerializedMessage>(const void*)>;
     IncidentRecorder(Options options, std::string directory, std::string config_path);

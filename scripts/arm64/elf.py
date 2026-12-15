@@ -8,7 +8,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
 
 ROOT = Path(os.environ["BUILD_ROOT"])
@@ -16,6 +15,7 @@ PREFIX = ROOT / "ws/install"
 PACKAGE = "lightning_lm"
 LIB = Path("install") / PACKAGE / "lib"
 BIN = LIB / PACKAGE
+SHARE = Path("install") / PACKAGE / "share" / PACKAGE
 ARM = Path("/usr/lib/aarch64-linux-gnu")
 ROS = Path("/opt/ros/humble")
 # The relocalization worker re-executes run_loc_online through /proc/self/exe.
@@ -42,27 +42,6 @@ def digest(path):
     return h.hexdigest()
 
 
-def unpack_site():
-    with tarfile.open(ROOT / "input/site.tgz", "r:gz") as archive:
-        for entry in archive:
-            path = Path(entry.name)
-            if not path.parts and entry.isdir():
-                continue
-            require(path.parts and not path.is_absolute() and ".." not in path.parts and
-                    (path.parts[0] in {"site", "runtime"} or path == Path("run_loc.sh")), entry.name)
-            if entry.isdir():
-                path.mkdir(parents=True, exist_ok=True)
-                continue
-            require(entry.isfile(), "Non-regular runtime file: " + entry.name)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with archive.extractfile(entry) as src, path.open("xb") as out:
-                shutil.copyfileobj(src, out)
-            path.chmod(0o755 if entry.mode & 0o111 or path.name == "run_loc.sh" else 0o644)
-    require(Path("runtime").is_dir() and Path("site/localization.yaml").is_file(), "Incomplete site")
-    entry = Path("run_loc.sh").read_text()
-    require("/runtime" in entry and "/src/" not in entry, "Launcher requires a source tree")
-
-
 def allowed(path):
     if set(path.parts) & EXCLUDE or FORBIDDEN.search(path.name):
         return False
@@ -75,6 +54,11 @@ def allowed(path):
     if "site-packages" in path.parts or "dist-packages" in path.parts:
         return path.suffix in {".py", ".pth"} or path.name in {"METADATA", "PKG-INFO", "entry_points.txt"}
     if "share" in path.parts:
+        if path.parts[:3] == (PACKAGE, "share", PACKAGE):
+            if path.name == "release_meta.env":
+                return True
+            if len(path.parts) >= 5 and path.parts[3] in {"config", "scripts", "deploy"}:
+                return path.suffix in {".yaml", ".json", ".sh", ".bash", ".py"}
         return ("ament_index" in path.parts or "colcon-core" in path.parts or
                 path.name == "package.xml" or path.suffix in {".dsv", ".sh", ".bash", ".py"})
     return False
@@ -93,7 +77,9 @@ def copy_runtime():
         shutil.copy2(target, dest)
     for name in REQUIRED_TOOLS:
         require(os.access(BIN / name, os.X_OK), BIN / name)
-    for script in Path("runtime/scripts").glob("run_sany_*.sh"):
+    require((SHARE / "config/sany/localization.yaml").is_file(), "缺少安装树运行配置")
+    require((SHARE / "release_meta.env").is_file(), "缺少安装树版本元数据")
+    for script in (SHARE / "scripts").glob("run_sany_*.sh"):
         for name in re.findall(r"\bros2\s+run\s+lightning_lm\s+([\w.-]+)", script.read_text()):
             require(name in REQUIRED_TOOLS, "Unverified launcher target: " + name)
     require(any(Path("install").rglob("*cpython-310-aarch64-linux-gnu.so")), "Missing ROS Python bindings")
@@ -204,7 +190,6 @@ def resolve_dependencies(needed, found, elf):
 def main():
     require(len(sys.argv) == 1, "Expected no arguments")
     require(Path("proof/commit").is_file() and Path("tests").is_dir(), "Run in package staging directory")
-    unpack_site()
     copy_runtime()
     elf, found, needed = {}, {}, set()
     for path in sorted(Path(".").rglob("*")):
@@ -229,6 +214,12 @@ def main():
     Path("proof/architectures.json").write_text(json.dumps(proof, indent=2) + "\n", encoding="utf-8")
     print("AArch64 ELF", len(elf), "dependencies", len(needed), "missing", missing, flush=True)
     require(not missing, missing)
+    metadata = dict(schema=1, component="loc", architecture="aarch64",
+                    commit=Path("proof/commit").read_text().strip(),
+                    source_sha256=Path("proof/source_sha256").read_text().strip(),
+                    contract_id=json.loads((SHARE / "scripts/diagnose_contract.json").read_bytes())["contract_id"],
+                    runtime_tests=Path("proof/runtime-tests.txt").read_text().splitlines())
+    Path("manifest.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

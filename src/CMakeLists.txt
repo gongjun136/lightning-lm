@@ -154,6 +154,15 @@ if(BUILD_TESTING)
         COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/scripts/test_localization_log_events.py)
     add_test(NAME diagnostic_contract_test
         COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/scripts/check_diagnostic_contract.py)
+    if(NOT CMAKE_CROSSCOMPILING)
+        add_test(NAME sany_localization_deploy_test
+            COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/scripts/deploy/test_deploy.py)
+        add_test(NAME arm64_release_tools_test
+            COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/scripts/arm64/test_release.py)
+        add_test(NAME sany_lidar_launcher_test
+            COMMAND ${CMAKE_COMMAND} -E env "LIGHTNING_TEST_MAP_MANIFEST_TOOL=$<TARGET_FILE:export_map_manifest>"
+                ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/scripts/test_sany_lidar_launcher.py)
+    endif()
     add_test(NAME online_logging_slow_sink_test
         COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/scripts/test_online_logging.py)
     add_test(NAME compute_profile_evidence_test

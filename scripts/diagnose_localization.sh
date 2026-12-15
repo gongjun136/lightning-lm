@@ -18,7 +18,7 @@ os.environ['LIGHTNING_DIAG_SCHEDULING_READY'] = '1'
 os.execv('/bin/bash', ['bash', os.path.join(sys.argv[1], 'diagnose_localization.sh'), *sys.argv[2:]])
 PY
 fi
-if [[ -r "${HOME}/.config/sany/workspace.bash" ]]; then
+if [[ -z ${LIGHTNING_LOC_ROOT:-} && -r "${HOME}/.config/sany/workspace.bash" ]]; then
   source "${HOME}/.config/sany/workspace.bash"
 fi
 # Sidecars work without ROS; a bare MCAP needs its recorded message definitions.

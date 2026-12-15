@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Package a clean cross build without executing the target binaries.
 set -euo pipefail
+umask 022
 export LC_ALL=C.UTF-8 PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
 
 root=${BUILD_ROOT:?missing release directory}
@@ -54,7 +55,7 @@ aarch64-linux-gnu-nm -D --defined-only "$geo/lib/libgeosun_msgs__rosidl_typesupp
 manifest=$input/runtime-tests.txt
 [[ -f $manifest && ! -L $manifest ]]
 mapfile -t tests < "$manifest"
-(( ${#tests[@]} > 0 ))
+(( ${#tests[@]} == 14 ))
 declare -A seen=()
 for name in "${tests[@]}"; do
     [[ $name =~ ^[a-z][a-z0-9_]*_test$ && -z ${seen[$name]+present} ]] ||
@@ -69,20 +70,35 @@ cp "$manifest" "$pkg/proof/runtime-tests.txt"
 
 cd "$pkg"
 python3 "$input/elf.py"
-bash -n run_loc.sh
-test -x run_loc.sh
 test -r install/setup.bash
-cmp site/localization.yaml "$workspace/src/lightning-lm/config/sany/localization.yaml"
-cmp runtime/config/sany/localization.yaml site/localization.yaml
+share=install/lightning_lm/share/lightning_lm
+cmp "$share/config/sany/localization.yaml" "$workspace/src/lightning-lm/config/sany/localization.yaml"
+for entry in run_sany_lidar_loc.sh run_sany_ins_only.sh diagnose_localization.sh; do
+    bash -n "$share/scripts/$entry"
+    chmod 0755 "$share/scripts/$entry"
+done
+for entry in run_loc.sh run_lidar.sh switch_release.sh; do
+    bash -n "$share/deploy/$entry"
+    chmod 0755 "$share/deploy/$entry"
+done
+chmod 0755 "$share/scripts/rotate_runs.py"
 file install/lightning_lm/lib/lightning_lm/{run_loc_online,check_localization_inputs,export_map_manifest} \
     install/lightning_lm/lib/liblightning_lm.libs.so tests/* | tee proof/file.txt
 test "$(grep -c 'ARM aarch64' proof/file.txt)" = "$((${#tests[@]} + 4))"
-find install tests proof runtime site run_loc.sh -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS
+# 先统一权限，再生成 SHA256SUMS，确保归档和包内文件权限一致。
+find . -type d -exec chmod 0755 {} +
+find . -type f -perm /111 -exec chmod 0755 {} +
+find . -type f ! -perm /111 -exec chmod 0644 {} +
+find proof -type f -exec chmod 0644 {} +
+find "$share" -type f \( -name '*.yaml' -o -name '*.json' -o -name '*.env' -o -name '*.bash' \) -exec chmod 0644 {} +
+find install tests proof manifest.json -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS
+chmod 0644 SHA256SUMS
 sha256sum --strict --check --quiet SHA256SUMS
 out=$(mktemp "$root/output/.release-XXXXXXXX")
 tar --sort=name --numeric-owner --owner=0 --group=0 -czf "$out" \
-    SHA256SUMS install tests proof site runtime run_loc.sh
+    SHA256SUMS install tests proof manifest.json
 cd "$root/output"
+chmod 0644 "$out"
 mv -f "$out" release-arm64.tgz
 sha256sum release-arm64.tgz | tee release-arm64.sha256
 du -h release-arm64.tgz

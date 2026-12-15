@@ -720,6 +720,17 @@ def log_rows(path, budget, warnings, reference=None, context=None,
                                     'background_matches', 'background_tests', 'background_gain_m',
                                     'ndt_points', 'accepted') if k in observed}
                 modern = 'SAFETY_DIAGNOSTIC' in line
+                if '_DISK_BUDGET' in line:
+                    for code, label in (('INCIDENT_DISK_BUDGET', '事件'),
+                                        ('MATCH_CAPTURE_DISK_BUDGET', '匹配失败'),
+                                        ('OVERLAP_OBSERVATION_DISK_BUDGET', '重合率观察')):
+                        if has_event(line, code):
+                            # 目录满时可能连状态文件也无法更新，保留日志中第一处独立证据。
+                            limits = config.setdefault('_capture_disk_limits', {})
+                            if code not in limits:
+                                limits[code] = f'{path}:byte={offset}'
+                                warnings.append(f'所扫描运行日志中有{label}采集受磁盘限制的记录，'
+                                                f'不代表定位故障或当前仍超限。见 {limits[code]}')
                 if 'event=LOC_TRAJECTORY_SAVED ' in line or 'event=LOC_TUM_' in line:
                     record_trajectory_event(config, line, f'{path}:byte={offset}')
                 timing = input_timing is not None and 'INPUT_TIMING ' in line
@@ -1935,6 +1946,8 @@ def analyze(path, process, selection, warnings, log_mb=32, bag_mb=128):
             warnings.append('事件状态 ' + str(summary.get('status')) + '；采集中/采集缺失不等于算法故障。')
         if summary.get('error'):
             warnings.append('采集错误: ' + summary['error'])
+        if summary.get('disk_limited') is True:
+            warnings.append('事件采集受目录配额或磁盘余量限制，缺失消息不能作为传感器断流的证据。')
         if summary.get('capture_loss_seen'):
             warnings.append('capture_loss_seen 是进程累计采集丢弃标记，不等于本事件全部丢失。')
         if 'startup_without_output' in summary.get('reasons', []):
@@ -2070,6 +2083,8 @@ def analyze(path, process, selection, warnings, log_mb=32, bag_mb=128):
                 trajectory_recording=dict(logged_limits.get('_trajectory', {}),
                                           final=logged_limits.get('_trajectory_final', {})),
                 capture_windows=windows, collector_totals=summary.get('collector_totals', {}),
+                incident_disk_limited=summary.get('disk_limited'),
+                capture_disk_limit_evidence=logged_limits.get('_capture_disk_limits', {}),
                 window_collector_drop_delta=max(dropped) - min(dropped) if dropped else None,
                 event_samples=dict(Counter(str(int(r['raw_runstate'])) for r in rows if number(r.get('raw_runstate')) is not None)),
                 log_samples=len(logdata), findings=findings, warnings=warnings,

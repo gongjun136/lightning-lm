@@ -29,6 +29,7 @@ TESTS = (
     "regional_geometry_test", "motion_reachability_test", "relocalization_confirmation_test",
 )
 BIN = "install/lightning_lm/lib/lightning_lm/"
+SHARE = "install/lightning_lm/share/lightning_lm/"
 MAIN = BIN + "run_loc_online"
 LIB = "install/lightning_lm/lib/liblightning_lm.libs.so"
 TARGETS = (MAIN, BIN + "check_localization_inputs", BIN + "export_map_manifest", LIB)
@@ -36,7 +37,8 @@ RMW = "/opt/ros/humble/lib/librmw_fastrtps_cpp.so"
 SYSTEM_OPENSSL = ("libcrypto.so.3", "libssl.so.3")
 SYSTEM_LIB_DIRS = {Path("/lib/aarch64-linux-gnu"), Path("/usr/lib/aarch64-linux-gnu")}
 FORBIDDEN = {".git", "src", "build", "__pycache__", "include", "cmake", "pkgconfig"}
-ROOTS = {"install", "runtime", "site", "tests", "proof", "SHA256SUMS", "run_loc.sh"}
+ROOTS = {"install", "tests", "proof", "SHA256SUMS", "manifest.json"}
+SCRATCH_ROOT = Path("/tmp")
 IMAGE_ID = "sha256:62ddbd8edabe9d28ea71dd1082dc148163d63413eaee5180d160778b12c8fb13"
 
 
@@ -61,12 +63,19 @@ def member_path(item):
             not FORBIDDEN.intersection(path.parts) and "\\" not in item.name and item.name.isprintable(),
             "归档含不安全的条目或路径")
     require(path.name not in SYSTEM_OPENSSL, "包内禁止携带系统 OpenSSL 库")
+    require(item.mode in ((0o755,) if item.isdir() else (0o644, 0o755)), "归档权限不规范")
+    if path.parts[0] in {"SHA256SUMS", "manifest.json"}:
+        require(len(path.parts) == 1 and item.isfile() and item.mode == 0o644, "根目录清单格式错误")
+    if item.isfile() and (path.parts[0] == "tests" or path.as_posix() in TARGETS[:3] or
+                          (path.as_posix().startswith(SHARE + "scripts/") and path.suffix == ".sh") or
+                          (path.as_posix().startswith(SHARE + "deploy/") and path.suffix == ".sh")):
+        require(item.mode == 0o755, "缺少程序执行权限 " + str(path))
     return path
 
 
 def unpack(archive, expected, root):
     # 同一文件描述符先核对外部散列，再逐项写入新建的空目录，不继承归档权限。
-    require(root.resolve(strict=True) == root and root.is_relative_to("/tmp") and not any(root.iterdir()),
+    require(root.resolve(strict=True) == root and root.is_relative_to(SCRATCH_ROOT) and not any(root.iterdir()),
             "验包目录必须是 /tmp 下新建的独立空目录")
     with archive.open("rb") as src:
         require(digest(src) == expected, "发布包 SHA-256 不匹配")
@@ -111,16 +120,22 @@ def verify(root, sha):
     require((proof / "docker_image").read_text().splitlines()[-1] == IMAGE_ID, "交叉编译镜像不匹配")
     info = (proof / "diagnostic_build_info.txt").read_text().splitlines()
     require("revision=" + sha in info and "dirty=0" in info, "构建源码有未提交改动或提交号不符")
-    contract = json.loads((root / "runtime/scripts/diagnose_contract.json").read_bytes())["contract_id"]
+    contract = json.loads((root / SHARE / "scripts/diagnose_contract.json").read_bytes())["contract_id"]
     require("contract_id=" + contract in info, "诊断契约不匹配")
     require("Point3Value" in (proof / "point3value.txt").read_text(), "缺少 Point3Value 类型支持")
     require((proof / "runtime-tests.txt").read_text().splitlines() == list(TESTS), "测试清单或顺序不匹配")
     require({name for name in files if name.startswith("tests/")} == {"tests/" + n for n in TESTS},
             "包内测试程序与清单不符")
-    require(manifest["site/localization.yaml"] == manifest["runtime/config/sany/localization.yaml"],
-            "独立配置与运行时配置不一致")
-    entry = (root / "run_loc.sh").read_text()
-    require("/runtime" in entry and "/src/" not in entry, "启动入口仍依赖源码目录")
+    meta = json.loads((root / "manifest.json").read_bytes())
+    require(meta == dict(schema=1, component="loc", architecture="aarch64", commit=sha,
+                         source_sha256=(proof / "source_sha256").read_text().strip(),
+                         contract_id=contract, runtime_tests=list(TESTS)), "版本清单与构建证明不符")
+    for key in ("config/sany/localization.yaml", "scripts/diagnose_localization.sh",
+                "scripts/run_sany_lidar_loc.sh", "scripts/run_sany_ins_only.sh",
+                "scripts/rotate_runs.py", "deploy/run_loc.sh", "deploy/run_lidar.sh",
+                "deploy/switch_release.sh", "deploy/env.bash", "deploy/site.bash",
+                "release_meta.env"):
+        require(SHARE + key in manifest, "缺少安装树运行文件 " + key)
     arch = json.loads((proof / "architectures.json").read_bytes())
     elf = {}
     for key, expected in manifest.items():
@@ -198,7 +213,7 @@ def run_checks(root, scratch):
             require(Path(found).resolve().is_relative_to(root / "install/geosun_msgs"), "未加载临时包内的 geosun_msgs")
     print("Candidate dynamic libraries OK", flush=True)
     for name in TESTS:
-        args = ["site/localization.yaml"] if name == "imu_qos_test" else []
+        args = [SHARE + "config/sany/localization.yaml"] if name == "imu_qos_test" else []
         cmd = ["/usr/bin/timeout", "--kill-after=5s", "180s", "/usr/bin/nice", "-n", "5",
                str(root / "tests" / name), *args]
         print("Running " + name, flush=True)

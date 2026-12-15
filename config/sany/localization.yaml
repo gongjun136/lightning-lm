@@ -283,7 +283,7 @@ diagnostics:
   overlap_observation_capture:
     enabled: true
     cooldown_seconds: 30.0
-    disk_mb: 256
+    disk_mb: 0  # 0 表示运行中不设单次采集配额，历史容量由运行目录轮转控制
     min_free_mb: 2048
     event_mb: 64
     write_mb_per_second: 2.0
@@ -295,7 +295,7 @@ diagnostics:
     recovery_seconds: 2.0
     max_scan_points: 50000
     event_mb: 64
-    disk_mb: 1024
+    disk_mb: 0  # 0 表示运行中不设单次采集配额，仅保留 min_free_mb 防满盘
     min_free_mb: 2048
     protect_days: 7
     write_mb_per_second: 10.0
@@ -307,10 +307,10 @@ diagnostics:
     memory_mb: 2048
     max_message_mb: 64
     event_mb: 2048
-    disk_mb: 8192
+    disk_mb: 0  # 0 表示运行中不设单次采集配额，仅保留 min_free_mb 防满盘
     min_free_mb: 2048
     segment_mb: 32
-    max_events: 10
+    max_events: 0  # 0 表示运行中不限制单次运行保存的事件个数
     write_mb_per_second: 20.0
     startup_timeout_seconds: 8.0
     output_timeout_seconds: 0.5

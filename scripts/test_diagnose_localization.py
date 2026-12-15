@@ -1037,6 +1037,28 @@ class DiagnosisTest(unittest.TestCase):
         self.assertEqual(report['findings'], [])
         self.assertEqual(report['log_samples'], 0)
 
+    def test_disk_limit_is_a_coverage_warning_only(self):
+        event = self.event(100)
+        (event / 'timeline.csv').write_text('wall_ns,raw,published\n1793193058502960000,0,0\n')
+        self.assertIsNone(d.analyze(event, None, '指定路径', [])['incident_disk_limited'])
+        (event / 'summary.json').write_text(json.dumps(dict(
+            status='partial', disk_limited=True, collector_totals={'rejected_disk': 1})))
+        report = d.analyze(event, None, '指定路径', [])
+        self.assertTrue(report['incident_disk_limited'])
+        self.assertEqual(report['collector_totals']['rejected_disk'], 1)
+        self.assertTrue(any('目录配额' in w for w in report['warnings']))
+        self.assertEqual(report['findings'], [])
+
+    def test_full_disk_log_without_collector_status(self):
+        codes = ('INCIDENT_DISK_BUDGET', 'MATCH_CAPTURE_DISK_BUDGET', 'OVERLAP_OBSERVATION_DISK_BUDGET')
+        self.log.write_text(''.join(f'W1028 21:10:58.002000 42] event={code} 磁盘保护\n' for code in codes * 2))
+        with patch.object(d, 'bag_rows', return_value=[]):
+            report = d.analyze(self.run, None, '指定路径', [])
+        self.assertEqual(set(report['capture_disk_limit_evidence']), set(codes))
+        self.assertEqual(sum('采集受磁盘限制' in w for w in report['warnings']), 3)
+        self.assertIsNone(report['incident_disk_limited'])
+        self.assertFalse(report['has_safety_evidence'])
+
     def test_collector_startup_label_conflict_is_not_algorithm_fault(self):
         event = self.event(100)
         (event / 'summary.json').write_text(json.dumps(dict(status='partial', reasons=['startup_without_output'])))

@@ -15,9 +15,19 @@ LAUNCH_TIMEOUT = float(os.environ.get("LIGHTNING_TEST_LAUNCH_TIMEOUT_SEC", "30")
 
 
 class LauncherFailureTest(unittest.TestCase):
+    def test_per_run_capture_unlimited_and_safety(self):
+        diag = yaml.safe_load((REPO / 'config/sany/localization.yaml').read_text())['diagnostics']
+        for key in ('incident_capture', 'match_failure_capture', 'overlap_observation_capture'):
+            self.assertTrue(diag[key]['enabled'])
+            self.assertEqual(diag[key]['disk_mb'], 0)
+            self.assertGreaterEqual(diag[key]['min_free_mb'], 2048)
+        self.assertEqual(diag['incident_capture']['max_events'], 0)
+        self.assertTrue(diag['safety_fault_reporting_enabled'])
+
     def run_launcher(self, probe_exit, algorithm_exit, fixed_map_transform=None, missing_manifest=False,
                      aligned_map=False, record_bag=False, can=True, tf=False, imu_override=None,
-                     run_mode='production', compute_profile=None, legacy_profile=False, dual_core=None, ndt=None):
+                     run_mode='production', compute_profile=None, legacy_profile=False, dual_core=None, ndt=None,
+                     session_dir=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "setup.bash").write_text(":\n")
@@ -54,6 +64,10 @@ elif [[ "$1 $2 $3" == 'run lightning_lm check_localization_inputs' ]]; then
   echo "probe arguments: ${*:4}"
   exit "${PROBE_EXIT}"
 elif [[ "$1 $2 $3" == 'run lightning_lm run_loc_online' ]]; then
+  if flock -xn "${SANY_MATCH_FAILURE_DIR%/*}/.run.lock" true; then
+    echo "缺少运行目录锁" >&2
+    exit 93
+  fi
   echo "algorithm arguments: ${*:4}"
   echo "profile path: ${LIGHTNING_LM_COMPUTE_PROFILE_PATH:-<disabled>}"
   if [[ "${LIGHTNING_LM_COMPUTE_PROFILE:-0}" == 1 ]]; then
@@ -111,6 +125,18 @@ exit 91
             })
             if dual_core is not None:
                 env['LIGHTNING_LM_ORIN_DUAL_CORE'] = str(dual_core)
+                env.pop('XDG_RUNTIME_DIR', None)
+                env.pop('DBUS_SESSION_BUS_ADDRESS', None)
+                if session_dir:
+                    env.update(XDG_RUNTIME_DIR=session_dir, DBUS_SESSION_BUS_ADDRESS='unix:path=/custom-bus')
+                put = root / 'timeout'
+                put.write_text("""#!/bin/bash
+echo "$XDG_RUNTIME_DIR|$DBUS_SESSION_BUS_ADDRESS|$LIGHTNING_LM_CPU_AFFINITY|$LIGHTNING_LM_BACKGROUND_CPUS" >&2
+[[ "$*" == *AllowedCPUs=10-11* ]] && exit 0
+echo "拒绝第二个 scope" >&2
+exit 1
+""")
+                put.chmod(0o755)
             if ndt is not None:
                 env['LIGHTNING_LM_NDT_THREADS'] = str(ndt)
             if compute_profile is not None:
@@ -136,6 +162,17 @@ exit 91
         self.assertIn("mock input delivery check", files["logs/input_check.log"])
         self.assertNotIn("logs/run_loc_online.stderr.log", files)
 
+    def test_dual_core_requires_both_scopes_and_preserves_session(self):
+        for custom in (None, '/custom-dir'):
+            result, files = self.run_launcher(0, 0, dual_core=1, session_dir=custom)
+            self.assertNotEqual(result.returncode, 0)
+            directory = custom or f'/run/user/{os.getuid()}'
+            bus = '/custom-bus' if custom else directory + '/bus'
+            self.assertIn(f'{directory}|unix:path={bus}|10-11|11', result.stderr)
+            self.assertIn('拒绝第二个 scope', result.stderr)
+            self.assertIn('双核模式预检失败', result.stderr)
+            self.assertFalse(files)
+
     def test_invalid_dual_core_profile_cannot_start_localization(self):
         result, files = self.run_launcher(0, 0, dual_core=2)
         self.assertNotEqual(result.returncode, 0)
@@ -154,6 +191,9 @@ exit 91
         self.assertIn("algorithm_exit_code=23", files["run_metadata.txt"])
         self.assertIn("mock algorithm failure", files["logs/run_loc_online.stderr.log"])
         self.assertRegex(files["logs/run_loc_online.stdout.log"], r'--incident_dir=\S+/runs/test/results/incidents')
+        self.assertRegex(files["logs/run_loc_online.stdout.log"],
+                         r'--output_published_tum=\S+/runs/test/results/trajectory_published_rear_axle\.tum')
+        self.assertTrue(files['.run.lock'].strip().isdecimal())
         metadata = dict(line.split('=', 1) for line in files['run_metadata.txt'].splitlines() if '=' in line)
         run = Path(metadata['run_dir'])
         self.assertEqual(Path(metadata['match_failure_dir']), run / 'match_failures')

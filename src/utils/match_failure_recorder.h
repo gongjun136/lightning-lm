@@ -71,7 +71,7 @@ class MatchFailureRecorder {
         double cooldown_seconds = 30;  // Legacy YAML compatibility; episodes replace periodic capture.
         double recovery_seconds = 2, write_mb_per_second = 10;
         unsigned protect_days = 7;
-        std::uint64_t disk_mb = 1024, min_free_mb = 2048, event_mb = 64;
+        std::uint64_t disk_mb = 0, min_free_mb = 2048, event_mb = 64;
         unsigned max_scan_points = 50000;
         static Options FromYaml(const YAML::Node& node);
         void Validate() const;

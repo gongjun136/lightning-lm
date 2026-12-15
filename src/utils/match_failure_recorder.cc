@@ -193,8 +193,9 @@ void MatchFailureRecorder::Options::Validate() const {
     if (!std::isfinite(cooldown_seconds) || cooldown_seconds < 1 || cooldown_seconds > 3600 ||
         !std::isfinite(recovery_seconds) || recovery_seconds < 1 || recovery_seconds > 60 ||
         !std::isfinite(write_mb_per_second) || write_mb_per_second < 1 || write_mb_per_second > 1000 ||
-        protect_days < 7 || protect_days > 3650 || disk_mb < 1 || disk_mb > 1048576 ||
-        min_free_mb > 1048576 || event_mb < 1 || event_mb > 64 || disk_mb < event_mb ||
+        protect_days < 7 || protect_days > 3650 ||
+        (disk_mb != 0 && (disk_mb < event_mb || disk_mb > 1048576)) ||
+        min_free_mb > 1048576 || event_mb < 1 || event_mb > 64 ||
         max_scan_points < 1 || max_scan_points > 50000)
         throw std::invalid_argument("match_failure_capture: invalid resource limits or protection shorter than 7 days");
 }
@@ -368,15 +369,22 @@ class MatchFailureRecorder::Impl {
         out
             << ",\"writer_scheduling\":" << scheduling << "}\n";
         const fs::path path = fs::path(context.directory)/"collector_status.json";
-        WriteText(path.string()+".tmp", out.str()); fs::rename(path.string()+".tmp", path);
+        const auto data = out.str();
+        // 原子替换期间旧文件和临时文件同时占用空间；disk_mb=0 时不设目录配额，仅守磁盘余量底线。
+        if ((options.disk_mb > 0 && DirectoryBytes(context.directory) + data.size() > options.disk_mb * MiB) ||
+            fs::space(context.directory).available < options.min_free_mb * MiB + data.size()) return;
+        WriteText(path.string()+".tmp", data); fs::rename(path.string()+".tmp", path);
     }
     bool Reserve(std::uint64_t needed) {
         struct Event { fs::path path; std::uint64_t bytes; std::int64_t wall; };
         std::vector<Event> events;
         const fs::path root(context.directory);
+        if (options.disk_mb == 0 && fs::space(root).available >= options.min_free_mb * MiB + needed) {
+            return true;
+        }
         // Crashed .partial packages, foreign files and rendering caches consume
         // the same quota. Only explicitly owned, expired events may be removed.
-        std::uint64_t used = DirectoryBytes(root);
+        std::uint64_t used = options.disk_mb > 0 ? DirectoryBytes(root) : 0;
         for (const auto& item : fs::directory_iterator(root)) {
             if (item.is_symlink() || !item.is_directory() || item.path().filename().string().rfind(Prefix(), 0) != 0 ||
                 fs::is_symlink(item.path()/"OWNER") ||
@@ -389,13 +397,15 @@ class MatchFailureRecorder::Impl {
         std::sort(events.begin(), events.end(), [](const Event& a, const Event& b) { return a.wall < b.wall; });
         const auto cutoff = Now(true) - static_cast<std::int64_t>(options.protect_days)*86400*1000000000LL;
         for (const auto& event : events) {
-            if (used + needed <= options.disk_mb*MiB && fs::space(root).available >= options.min_free_mb*MiB+needed) break;
+            const bool quota_ok = options.disk_mb == 0 || used + needed <= options.disk_mb * MiB;
+            if (quota_ok && fs::space(root).available >= options.min_free_mb * MiB + needed) break;
             // Missing/invalid timestamps and all protected events are retained.
-            if (event.wall <= 0 || event.wall > cutoff) continue;
+            if (event.wall <= 0 || event.wall > cutoff || fs::exists(event.path / ".keep")) continue;
             if (fs::weakly_canonical(event.path).parent_path() != root) throw std::runtime_error("unsafe match evidence retention path");
-            fs::remove_all(event.path); used -= event.bytes;
+            fs::remove_all(event.path); if (used >= event.bytes) used -= event.bytes;
         }
-        return used + needed <= options.disk_mb*MiB && fs::space(root).available >= options.min_free_mb*MiB+needed;
+        const bool quota_ok = options.disk_mb == 0 || used + needed <= options.disk_mb * MiB;
+        return quota_ok && fs::space(root).available >= options.min_free_mb * MiB + needed;
     }
     void Save(const Slot& slot) {
         const Frame& f = slot.frame;
@@ -492,7 +502,17 @@ class MatchFailureRecorder::Impl {
             s
               << ",\"files\":{\"scan\":\"scan.bin\",\"map\":\"map_local.bin\",\"config\":" << (context.config_snapshot.empty() ? "null" : "\"config.yaml\"") << "},\"files_sha256\":{\"scan\":" << Json(scan_hash.Finish()) << ",\"map\":" << Json(map_hash.Finish()) << "}"
               << ",\"protection_days\":" << options.protect_days << ",\"writer_scheduling\":" << scheduling << "}\n";
-            WriteText(temporary/"summary.json", s.str()); Sync(temporary,true);
+            const auto summary = s.str();
+            if (DirectoryBytes(temporary) + summary.size() > needed ||
+                (options.disk_mb > 0 && DirectoryBytes(root) + summary.size() > options.disk_mb * MiB) ||
+                fs::space(root).available < options.min_free_mb * MiB + summary.size()) {
+                ++disk_rejected;
+                last_error = "证据包超出预留空间或磁盘余量不足";
+                LOG(WARNING) << Event("DISK_BUDGET") << " " << last_error;
+                fs::remove_all(temporary);
+                return;
+            }
+            WriteText(temporary/"summary.json", summary); Sync(temporary,true);
             fs::rename(temporary, final); Sync(root,true); ++saved; last_error.clear();
             LOG(INFO) << Event("SAVED") << " saved=" << final
                       << " sensor_stamp_ns=" << f.sensor_stamp_ns

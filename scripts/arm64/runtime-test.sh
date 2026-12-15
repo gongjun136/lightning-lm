@@ -12,11 +12,28 @@ cd /verify
 grep -Exq '[0-9a-f]{64}  release-arm64\.tgz' release-arm64.sha256 || die '发布包摘要记录无效'
 sha256sum --strict -c release-arm64.sha256
 root=$(mktemp -d /tmp/clean.XXXXXXXX)
+umask 022
 tar --no-same-owner -xzf release-arm64.tgz -C "$root"
 cd "$root"
 [[ ! -e src && ! -e .git && -z $(find . -type l -print -quit) ]] ||
     die '发布包中存在源码、版本库或符号链接'
 sha256sum --strict --quiet -c SHA256SUMS
+[[ -z $(find . -mindepth 1 \( -type d ! -perm 0755 -o -type f ! -perm 0644 ! -perm 0755 \) -print -quit) ]] ||
+    die '发布文件权限不规范'
+python3 - <<'PY'
+import json
+from pathlib import Path
+root = Path('.')
+if {p.name for p in root.iterdir()} != {'install', 'tests', 'proof', 'SHA256SUMS', 'manifest.json'}:
+    raise SystemExit("发布包顶层目录不符合要求")
+meta = json.loads(Path('manifest.json').read_bytes())
+if meta != dict(schema=1, component="loc", architecture="aarch64",
+                commit=Path('proof/commit').read_text().strip(),
+                source_sha256=Path('proof/source_sha256').read_text().strip(),
+                contract_id=json.loads(Path('install/lightning_lm/share/lightning_lm/scripts/diagnose_contract.json').read_bytes())['contract_id'],
+                runtime_tests=Path('proof/runtime-tests.txt').read_text().splitlines()):
+    raise SystemExit("版本清单与发布证明不符")
+PY
 
 # 清单由外层从验包程序 --list-tests 导出，不能只相信包内声明。
 manifest=/verify/runtime-tests.txt
@@ -59,18 +76,17 @@ if [[ ${LD_LIBRARY_PATH:-} == *"/work/"* ]]; then
     exit 21
 fi
 
-# 只改内存中的启动脚本，既不依赖现场账户目录，也不改动已校验的发布文件。
-deploy=$(sed -nE 's@^[[:space:]]*export LIGHTNING_LM_BUILD_WS="(/[a-zA-Z0-9_./-]+)"$@\1@p' run_loc.sh)
-[[ $deploy =~ ^/[a-zA-Z0-9_./-]+$ && /$deploy/ != */../* ]] ||
-    die '无法从启动入口识别发布目录'
-entry=$(cat run_loc.sh)
-[[ $entry == *"LIGHTNING_LM_REPO_DIR=\"$deploy/runtime\""* && $entry != *'/src/'* ]] ||
-    die '启动入口未使用独立运行目录'
-entry=${entry//"$deploy"/"$root"}
-bash -s -- --help <<< "$entry" > "$root/entry_help"
-bash -s -- --diagnose --help <<< "$entry" > "$root/diagnose_help"
-grep -qi usage "$root/entry_help" && grep -qi usage "$root/diagnose_help" ||
-    die '启动或诊断入口未输出帮助'
+share="$root/install/lightning_lm/share/lightning_lm"
+export LIGHTNING_LM_REPO_DIR="$share" LIGHTNING_LM_BUILD_WS="$root"
+export LIGHTNING_LM_INSTALL_SETUP="$root/install/setup.bash"
+for entry in run_sany_lidar_loc.sh run_sany_ins_only.sh diagnose_localization.sh rotate_runs.py; do
+    [[ -x $share/scripts/$entry ]] || die "缺少可执行运行入口 $entry"
+done
+"$share/scripts/run_sany_lidar_loc.sh" --help > "$root/entry_help"
+"$share/scripts/run_sany_lidar_loc.sh" --diagnose --help > "$root/diagnose_help"
+python3 "$share/scripts/rotate_runs.py" --help > "$root/rotate_help"
+grep -qi usage "$root/entry_help" && grep -qi usage "$root/diagnose_help" && grep -qi usage "$root/rotate_help" ||
+    die '启动、诊断或轮转入口未输出帮助'
 
 bin=install/lightning_lm/lib/lightning_lm
 targets=("$bin/run_loc_online" "$bin/check_localization_inputs" "$bin/export_map_manifest"
@@ -87,7 +103,7 @@ done
 echo "AArch64 loader OK for ${#targets[@]} targets"
 for t in "${tests[@]}"; do
     args=()
-    if [[ $t == imu_qos_test ]]; then args=(site/localization.yaml); fi
+    if [[ $t == imu_qos_test ]]; then args=("$share/config/sany/localization.yaml"); fi
     if ! timeout --kill-after=5s 120s "tests/$t" "${args[@]}" > "$root/$t.log" 2>&1; then
         tail -15 "$root/$t.log" >&2
         echo "ARM64 回归测试失败或超时：$t" >&2

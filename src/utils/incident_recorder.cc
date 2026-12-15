@@ -64,10 +64,9 @@ std::uint64_t DirectoryBytes(const fs::path& path) {
         if (!entry.is_symlink() && entry.is_regular_file()) result += entry.file_size();
     return result;
 }
-void CopySmallFile(const fs::path& source, const fs::path& target) {
-    if (!source.empty() && fs::is_regular_file(source) && fs::file_size(source) <= MiB)
-        fs::copy_file(source, target, fs::copy_options::overwrite_existing);
-}
+struct DiskLimit : std::runtime_error {
+    DiskLimit() : std::runtime_error("事件目录配额或磁盘剩余空间不足") {}
+};
 enum Reason : unsigned {
     Raw2 = 1, Raw4 = 2, Raw9 = 4, Startup = 8, Output = 16, Input = 32, FrozenStamp = 64
 };
@@ -107,9 +106,10 @@ void IncidentRecorder::Options::Validate() const {
         !std::isfinite(cooldown_seconds) || cooldown_seconds < 0 || cooldown_seconds > 3600 ||
         max_event_seconds < post_seconds || max_event_seconds > 120 ||
         memory_mb < 1 || memory_mb > 65536 || max_message_mb < 1 || max_message_mb > memory_mb ||
-        event_mb < 1 || event_mb > 65536 || disk_mb < event_mb + 1 || disk_mb > 1048576 ||
+        event_mb < 1 || event_mb > 65536 ||
+        (disk_mb != 0 && (disk_mb < event_mb || disk_mb > 1048576)) ||
         segment_mb < 1 || segment_mb > event_mb || min_free_mb > 1048576 ||
-        max_events < 1 || max_events > 1000)
+        max_events > 1000)
         throw std::invalid_argument("incident_capture: inconsistent or unbounded resource limits");
 }
 
@@ -156,6 +156,7 @@ class IncidentRecorder::Impl {
         std::vector<double> trigger_callback_age, trigger_stamp_age;
         std::uint64_t bytes = 0, omitted = 0;
         std::uint64_t closed_disk_bytes = 0;
+        bool disk_limited = false;
         std::string error;
     };
     Options options;
@@ -164,6 +165,7 @@ class IncidentRecorder::Impl {
     std::shared_ptr<Budget> budget = std::make_shared<Budget>();
     std::atomic<std::uint64_t> received{0}, admitted{0}, busy{0}, full{0}, oversized{0};
     std::atomic<std::uint64_t> events{0}, merged{0}, suppressed{0}, errors{0}, written{0};
+    std::atomic<std::uint64_t> rejected_disk{0};
     std::atomic<std::int64_t> prepared{0}, publish_begin{0}, publish_end{0}, pipeline_at{0};
     std::atomic<bool> publishing{false}, running{false}, stopping{false}, stop_monitor{false};
     std::atomic<unsigned> fault_edges{0};
@@ -185,7 +187,7 @@ class IncidentRecorder::Impl {
     Stats StatsNow() const {
         return {budget->held.load(), budget->peak.load(), received.load(), admitted.load(),
                 busy.load(), full.load(), oversized.load(), events.load(), merged.load(),
-                suppressed.load(), errors.load(), written.load()};
+                suppressed.load(), errors.load(), written.load(), rejected_disk.load()};
     }
     bool Add(int stream, std::shared_ptr<const void> message, std::uint64_t bytes,
              std::int64_t steady, std::int64_t wall) {
@@ -339,8 +341,29 @@ class IncidentRecorder::Impl {
             << ",\"dropped_busy\":" << s.dropped_busy << ",\"dropped_budget\":" << s.dropped_budget
             << ",\"dropped_oversize\":" << s.dropped_oversize << ",\"events\":" << s.events
             << ",\"merged\":" << s.merged << ",\"suppressed\":" << s.suppressed
+            << ",\"disk_mb\":" << options.disk_mb << ",\"min_free_mb\":" << options.min_free_mb
+            << ",\"rejected_disk\":" << s.rejected_disk
             << ",\"writer_errors\":" << s.writer_errors << ",\"written_messages\":" << s.written << '}';
         return out.str();
+    }
+    // 只由持有目录独占锁的写线程调用。disk_mb=0 表示不设单次运行目录配额，仅守磁盘余量底线。
+    bool Fits(std::uint64_t bytes, std::uint64_t extra_disk) const {
+        if (options.disk_mb > 0) {
+            const auto limit = options.disk_mb * MiB;
+            if (bytes > limit || DirectoryBytes(directory) > limit - bytes) return false;
+        }
+        return fs::space(directory).available >= options.min_free_mb * MiB + extra_disk;
+    }
+    void WriteMetadata(const fs::path& path, const std::string& data) {
+        if (!Fits(data.size(), data.size())) throw DiskLimit();
+        AtomicWrite(path, data);
+    }
+    void MarkLimited(Event& event) {
+        if (event.disk_limited) return;
+        event.disk_limited = true;
+        ++rejected_disk;
+        LOG(WARNING) << "INCIDENT_CAPTURE event=INCIDENT_DISK_BUDGET 事件目录配额或磁盘余量不足，采集受限 disk_mb="
+                     << options.disk_mb << " min_free_mb=" << options.min_free_mb;
     }
     void Report(const Event& event, const std::string& status) {
         std::string first = "unknown";
@@ -358,6 +381,7 @@ class IncidentRecorder::Impl {
              << ",\"shutdown_shortened_window\":" << (event.shortened ? "true" : "false")
              << ",\"serialized_bytes\":" << event.bytes << ",\"omitted_messages\":" << event.omitted
              << ",\"closed_disk_bytes\":" << event.closed_disk_bytes
+             << ",\"disk_limited\":" << (event.disk_limited ? "true" : "false")
              << ",\"capture_loss_seen\":" << (busy + full + oversized > 0 ? "true" : "false")
              << ",\"error\":" << Json(event.error) << ",\"collector_totals\":" << StatsJson()
              << ",\"streams\":[";
@@ -387,7 +411,7 @@ class IncidentRecorder::Impl {
                  << ',' << s.dropped << ',' << Json(Stage(s)) << ']';
         }
         rows << ']';
-        AtomicWrite(event.path / "summary.json", json.str());
+        WriteMetadata(event.path / "summary.json", json.str());
         std::ostringstream html;
         html << R"HTML(<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>定位故障事件</title>
 <style>body{font:16px system-ui;max-width:1200px;margin:32px auto;background:#111827;color:#e5e7eb;padding:20px}a{color:#93c5fd}canvas{width:100%;height:250px;background:#1f2937}table{border-collapse:collapse;width:100%;font-size:13px}td,th{padding:7px;border-bottom:1px solid #374151;text-align:left}tr:hover{background:#374151}pre{white-space:pre-wrap}input{padding:8px;width:300px}</style>
@@ -405,32 +429,48 @@ document.getElementById('coverage').textContent=summary.streams.map(s=>`${s.topi
 function render(){const q=document.getElementById('filter').value.toLowerCase();const root=document.getElementById('rows');root.replaceChildren();for(const r of samples){if(!r[11].includes(q))continue;const tr=document.createElement('tr');for(const v of [fmt(r[0]),`${r[1]}/${r[2]}`,`${fmt(r[3])}/${fmt(r[4])}`,fmt(r[5]),`${r[6]}/${r[7]}`,fmt(r[8]),r[10],r[11]]){const td=document.createElement('td');td.textContent=v;tr.append(td)}root.append(tr)}}document.getElementById('filter').oninput=render;render();
 const c=document.getElementById('plot'),ctx=c.getContext('2d');if(samples.length>1){const a=samples[0][0],b=samples.at(-1)[0];const max=Math.max(1,...samples.flatMap(r=>r.slice(3,6).filter(x=>Number.isFinite(x)&&x>=0)));for(const [k,color] of [[3,'#60a5fa'],[4,'#fb923c'],[5,'#34d399']]){ctx.strokeStyle=color;ctx.beginPath();let started=false;for(const r of samples){if(!Number.isFinite(r[k])||r[k]<0){started=false;continue}const x=30+(r[0]-a)/Math.max(.01,b-a)*1040,y=220-r[k]/max*190;if(started)ctx.lineTo(x,y);else ctx.moveTo(x,y);started=true}ctx.stroke()}ctx.fillStyle='#e5e7eb';ctx.fillText(`${a.toFixed(1)}s → ${b.toFixed(1)}s; y最大 ${max.toFixed(2)}s`,30,240)}
 </script></html>)JS";
-        AtomicWrite(event.path / "summary.html", html.str());
+        WriteMetadata(event.path / "summary.html", html.str());
     }
     void Prepare(Event& event) {
-        std::vector<std::pair<fs::path, std::uint64_t>> old;
-        std::uint64_t total = 0;
-        for (const auto& entry : fs::directory_iterator(directory)) {
-            if (entry.is_symlink() || !entry.is_directory() || entry.path().filename().string().rfind("event_", 0) != 0) continue;
-            std::ifstream marker(entry.path() / "OWNER"); std::string owner; std::getline(marker, owner);
-            if (owner != Owner) continue;
-            auto bytes = DirectoryBytes(entry.path()); old.emplace_back(entry.path(), bytes); total += bytes;
+        if (options.max_events > 0 || options.disk_mb > 0) {
+            std::vector<std::pair<fs::path, std::uint64_t>> old;
+            std::uint64_t total = DirectoryBytes(directory);
+            const auto reserve = std::min(options.event_mb, std::max(options.segment_mb, options.max_message_mb)) * MiB + MiB / 4;
+            for (const auto& entry : fs::directory_iterator(directory)) {
+                if (entry.is_symlink() || !entry.is_directory() || entry.path().filename().string().rfind("event_", 0) != 0) continue;
+                if (fs::is_symlink(entry.path() / "OWNER") || fs::exists(entry.path() / ".keep")) continue;
+                std::ifstream marker(entry.path() / "OWNER"); std::string owner; std::getline(marker, owner);
+                if (owner != Owner) continue;
+                old.emplace_back(entry.path(), DirectoryBytes(entry.path()));
+            }
+            std::sort(old.begin(), old.end());
+            std::size_t count = old.size();
+            for (const auto& item : old) {
+                const bool count_ok = options.max_events == 0 || count < options.max_events;
+                const bool disk_ok = options.disk_mb == 0 || total + reserve <= options.disk_mb * MiB;
+                if (count_ok && disk_ok) break;
+                // Only immediate, owned, non-symlink children of the locked archive.
+                if (fs::weakly_canonical(item.first).parent_path() != directory) throw std::runtime_error("unsafe retention path");
+                fs::remove_all(item.first); total -= item.second; --count;
+            }
         }
-        std::sort(old.begin(), old.end());
-        std::size_t count = old.size();
-        for (const auto& item : old) {
-            if (count < options.max_events && total + (options.event_mb + 1) * MiB <= options.disk_mb * MiB) break;
-            // Only immediate, owned, non-symlink children of the locked archive.
-            if (fs::weakly_canonical(item.first).parent_path() != directory) throw std::runtime_error("unsafe retention path");
-            fs::remove_all(item.first); total -= item.second; --count;
+        std::uint64_t required = MiB / 4;
+        std::vector<fs::path> copies;
+        if (!config.empty()) {
+            for (const auto& source : {config, config.parent_path() / "run_metadata.txt"}) {
+                if (fs::is_regular_file(source) && fs::file_size(source) <= MiB) {
+                    copies.push_back(source);
+                    required += fs::file_size(source);
+                }
+            }
         }
-        if (fs::space(directory).available < (options.min_free_mb + std::max(options.segment_mb, options.max_message_mb) + 1) * MiB)
-            throw std::runtime_error("insufficient free disk space for incident capture");
-        event.path = directory / ("event_" + std::to_string(event.wall) + "_" + std::to_string(getpid()));
-        if (!fs::create_directory(event.path)) throw std::runtime_error("incident directory already exists");
-        AtomicWrite(event.path / "OWNER", std::string(Owner) + '\n');
-        CopySmallFile(config, event.path / "config.yaml");
-        if (!config.empty()) CopySmallFile(config.parent_path() / "run_metadata.txt", event.path / "run_metadata.txt");
+        if (!Fits(required, required)) throw DiskLimit();
+        auto path = directory / ("event_" + std::to_string(event.wall) + "_" + std::to_string(getpid()));
+        if (!fs::create_directory(path)) throw std::runtime_error("incident directory already exists");
+        event.path = path;
+        WriteMetadata(path / "OWNER", std::string(Owner) + '\n');
+        for (const auto& source : copies)
+            fs::copy_file(source, path / (source == config ? "config.yaml" : "run_metadata.txt"));
         Report(event, "capturing");
     }
     void WriteEvent(const std::shared_ptr<Event>& event) {
@@ -438,17 +478,47 @@ const c=document.getElementById('plot'),ctx=c.getContext('2d');if(samples.length
         std::uint64_t segment_bytes = 0;
         std::int64_t opened_at = 0, pace_until = Steady();
         std::string segment;
-        std::ofstream csv;
+        std::ostringstream csv;
+        std::ofstream timeline;
+        auto flush_csv = [&] {
+            const auto data = csv.str();
+            if (!Fits(data.size() + 65536, data.size() + 65536)) throw DiskLimit();
+            timeline << data;
+            timeline.flush();
+            if (!timeline) throw std::runtime_error("事件时间线写入失败");
+            csv.str("");
+        };
+        // MCAP 关闭时才知道索引、消息类型和 metadata.yaml 的真实大小。
+        // 在同一 results 目录暂存一个分段，核算后才发布并计入各话题覆盖范围。
+        fs::path pending;
+        struct PendingRow { int stream; std::int64_t steady; };
+        std::vector<PendingRow> pending_rows;
         auto close_segment = [&] {
             if (!bag) return;
             bag->close(); bag.reset();
-            event->segments.push_back(segment); segment_bytes = 0;
+            flush_csv();
+            const auto actual = DirectoryBytes(pending);
+            if (!Fits(actual + MiB / 4, MiB / 4)) {
+                MarkLimited(*event);
+                event->omitted += pending_rows.size();
+                fs::remove_all(pending);
+            } else {
+                fs::rename(pending, event->path / segment);
+                event->segments.push_back(segment);
+                event->bytes += segment_bytes;
+                for (const auto& row : pending_rows) {
+                    ++event->counts[row.stream]; ++written;
+                    if (!event->first_written[row.stream]) event->first_written[row.stream] = row.steady;
+                    event->last_written[row.stream] = row.steady;
+                }
+            }
+            pending.clear(); pending_rows.clear(); segment_bytes = 0;
             event->closed_disk_bytes = DirectoryBytes(event->path);
-            csv.flush(); Report(*event, "capturing");
+            Report(*event, "capturing");
         };
         try {
             Prepare(*event);
-            csv.open(event->path / "timeline.csv");
+            timeline.open(event->path / "timeline.csv");
             csv << "relative_sec,wall_ns,raw,selected,published,strict,imu_callback_age,lidar_callback_age,stamp_advance_age,prepared_age,publish_begin_age,publish_end_age,publishing,pipeline_age,sensor_pending,localization_pending,high_frequency_pending,sensor_dropped,localization_dropped,sensor_lag,match_age,match_stale,output_gate,missing_lidars,lio_ms,major_sigma,lateral_sigma,yaw_sigma,covariance_valid,unobservable,collector_dropped,observed_stage,consistency,uncertainty,translation_condition,yaw_condition,confirmed_failure,unknown_tolerated,optional_can_unavailable,output_stale,localization_lost,radar_all_failed,non_sync_fault,non_sync_all_pass,bounded_policy_enabled,time_sync_fault_mask,bounded_sync_warning_mask,error_x,error_y,error_yaw_rad,output_age_sec,imu_arrival_age_sec,imu_stamp_lag_sec,can_arrival_age_sec,can_stamp_lag_sec,yaw_pass_age_sec,policy_version,startup_pending,startup_expired,startup_age_sec,confirmed_tracking_lost,output_gate_open,latest_match_valid,valid_match_age_sec,output_continuous,localization_healthy_for_degraded,partial_radar_suppressed,partial_radar_suppression_reason,lidar_frame_started,lidar_frame_seen,lidar_frame_warning,lidar_frame_fault,lidar_frame_age_sec,lidar_frame_recovery_count,match_failure_grace_active,match_failure_grace_age_sec,match_failure_grace_suppressed,translation_failure_latched";
             motion_diagnostics::WriteTranslationCsvHeader(csv);
             csv << '\n';
@@ -498,50 +568,57 @@ const c=document.getElementById('plot'),ctx=c.getContext('2d');if(samples.length
                         << ',' << s.safety.translation_failure_latched;
                     motion_diagnostics::WriteTranslationCsvValues(csv, s.safety.translation_evidence);
                     csv << '\n';
+                    if (csv.tellp() >= 65536) flush_csv();
                     continue;
                 }
-                if (event->bytes >= options.event_mb * MiB || event->closed_disk_bytes >= options.event_mb * MiB) {
+                if (event->disk_limited || event->bytes + segment_bytes >= options.event_mb * MiB ||
+                    event->closed_disk_bytes >= options.event_mb * MiB) {
                     ++event->omitted; continue;
                 }
                 const auto& stream = *streams[row->stream];
                 auto serialized = stream.serialize(row->message.get());
                 const auto bytes = serialized->size();
-                if (bytes > options.max_message_mb * MiB || event->bytes + bytes > options.event_mb * MiB) {
+                if (bytes > options.max_message_mb * MiB || event->bytes + segment_bytes + bytes > options.event_mb * MiB) {
                     ++event->omitted; continue;
                 }
-                if (bag && segment_bytes + bytes > options.segment_mb * MiB) close_segment();
-                if (event->closed_disk_bytes >= options.event_mb * MiB) { ++event->omitted; continue; }
+                if (bag && (segment_bytes + bytes > options.segment_mb * MiB || pending_rows.size() >= 16384)) close_segment();
+                if (event->disk_limited || event->closed_disk_bytes >= options.event_mb * MiB) { ++event->omitted; continue; }
                 if (!bag) {
-                    // Reserve a complete segment (or one oversized-to-segment message),
-                    // not only the first small message in it. Filesystem use is checked
-                    // at every close; disk_mb is a retention target with one-segment slack.
-                    const auto reserve = std::max(options.segment_mb * MiB, bytes) + MiB;
-                    if (fs::space(directory).available < options.min_free_mb * MiB + reserve)
-                        throw std::runtime_error("free disk floor reached while exporting");
+                    const auto reserve = std::max(options.segment_mb * MiB, bytes) + MiB / 4;
+                    if (!Fits(reserve, reserve)) { MarkLimited(*event); ++event->omitted; continue; }
                     segment = "segment_" + std::to_string(event->segments.size());
                     rosbag2_storage::StorageOptions storage;
-                    storage.uri = (event->path / segment).string(); storage.storage_id = "mcap";
+                    pending = directory.parent_path() / ("." + event->path.filename().string() + "_" + segment + ".partial");
+                    if (fs::exists(pending)) { pending.clear(); throw std::runtime_error("事件暂存路径已存在"); }
+                    storage.uri = pending.string(); storage.storage_id = "mcap";
                     storage.storage_preset_profile = "fastwrite"; storage.max_cache_size = 0;
                     bag = std::make_unique<rosbag2_cpp::Writer>(); bag->open(storage);
                     opened_at = Steady();
                 }
                 bag->write(serialized, stream.topic, stream.type, rclcpp::Time(row->wall));
-                event->bytes += bytes; segment_bytes += bytes; ++event->counts[row->stream]; ++written;
-                if (!event->first_written[row->stream]) event->first_written[row->stream] = row->steady;
-                event->last_written[row->stream] = row->steady;
+                segment_bytes += bytes;
+                pending_rows.push_back({row->stream, row->steady});
                 // Average export-rate limit; only the writer sleeps. No compression.
                 pace_until = std::max(pace_until, Steady()) + std::int64_t(bytes / (options.write_mb_per_second * MiB) * 1e9);
                 std::this_thread::sleep_until(std::chrono::steady_clock::time_point(std::chrono::nanoseconds(pace_until)));
             }
-            close_segment(); csv.flush();
-            if (!csv) throw std::runtime_error("timeline write failed");
+            close_segment(); flush_csv();
             Report(*event, event->omitted || event->shortened || busy + full + oversized > 0 ? "partial" : "complete");
             LOG(INFO) << "INCIDENT_CAPTURE saved=" << event->path << " bytes=" << event->bytes
                       << " omitted=" << event->omitted;
+        } catch (const DiskLimit&) {
+            MarkLimited(*event);
+            event->omitted += pending_rows.size();
+            try { if (!event->path.empty()) Report(*event, "partial"); } catch (...) {}
         } catch (const std::exception& e) {
             ++errors; event->error = e.what();
             LOG(ERROR) << "INCIDENT_CAPTURE event=INCIDENT_EXPORT_FAILED 事件导出失败 detail=" << e.what();
             try { close_segment(); if (!event->path.empty()) Report(*event, "error"); } catch (...) {}
+        }
+        if (!pending.empty()) {
+            bag.reset();
+            std::error_code ec;
+            fs::remove_all(pending, ec);
         }
     }
     void WriterLoop() {
@@ -561,7 +638,8 @@ const c=document.getElementById('plot'),ctx=c.getContext('2d');if(samples.length
                 active.reset(); last_finished = Steady();
             }
             if (Age(Steady(), last_status) > 5 || !last_status) {
-                try { AtomicWrite(directory / "collector_status.json", StatsJson()); }
+                try { WriteMetadata(directory / "collector_status.json", StatsJson()); }
+                catch (const DiskLimit&) { LOG_EVERY_N(WARNING, 10) << "INCIDENT_CAPTURE event=INCIDENT_DISK_BUDGET 磁盘配额不足，跳过采集状态更新"; }
                 catch (const std::exception& e) { ++errors; LOG_EVERY_N(ERROR, 10) << "INCIDENT_CAPTURE event=INCIDENT_STATUS_FAILED 事件状态写入失败 detail=" << e.what(); }
                 last_status = Steady();
             }

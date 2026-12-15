@@ -23,8 +23,8 @@ void Sleep(double seconds) { std::this_thread::sleep_for(std::chrono::duration<d
 struct Fixture {
     fs::path root;
     Fixture() {
-        char pattern[] = "/tmp/lightning_incident_test.XXXXXX";
-        auto path = mkdtemp(pattern); Check(path != nullptr, "mkdtemp failed"); root = path;
+        auto pattern = (fs::temp_directory_path() / "lightning_incident_test.XXXXXX").string();
+        auto path = mkdtemp(pattern.data()); Check(path != nullptr, "mkdtemp failed"); root = path;
         std::ofstream(root / "config.yaml") << "diagnostics: {safety_fault_reporting_enabled: false}\n";
     }
     ~Fixture() { std::error_code ec; fs::remove_all(root, ec); }
@@ -267,6 +267,59 @@ void ExportBudgetAndMergedFaults() {
     Check(summary["reasons"].size() == 3 && r.GetStats().events == 1, "faults did not merge");
     r.Stop();
 }
+void ArchiveBudget() {
+    Recorder::Options{}.Validate();
+    Check(Recorder::Options{}.disk_mb == 0 && Recorder::Options{}.max_events == 0,
+          "事件采集默认应不设单次运行目录配额");
+    // 运行中不设单次目录配额（disk_mb=0, max_events=0）时，多次故障均应完整保留而不被截断或淘汰。
+    {
+        Fixture uf;
+        const auto unlimited_archive = uf.root / "unlimited";
+        auto uo = Options(); uo.disk_mb = 0; uo.max_events = 0; uo.event_mb = 2;
+        fs::path prev;
+        for (int i = 0; i < 2; ++i) {
+            Recorder ur(uo, unlimited_archive.string(), "");
+            Check(ur.Start(), "不限配额测试启动失败");
+            Recorder::Safety fault; fault.raw = 4; ur.ObserveSafety(fault);
+            prev = WaitComplete(unlimited_archive, 8, prev);
+            ur.Stop();
+            Check(ur.GetStats().rejected_disk == 0, "不限配额模式下不应拒绝事件");
+        }
+        Check(EventPaths(unlimited_archive).size() == 2, "不限配额模式下旧事件被意外淘汰");
+    }
+    Fixture f;
+    const auto archive = f.root / "limited";
+    fs::create_directories(archive);
+    constexpr std::uint64_t MiB = 1024 * 1024;
+    const auto foreign = archive / "external";
+    std::ofstream(foreign) << "retained";
+    fs::resize_file(foreign, MiB);
+    auto o = Options(); o.disk_mb = o.event_mb = 2;
+    Recorder r(o, archive.string(), "");
+    const int id = r.Register<std_msgs::msg::String>("/test/budget", Recorder::Kind::kDiagnostic);
+    Check(r.Start(), "配额测试启动失败");
+    auto msg = std::make_shared<std_msgs::msg::String>();
+    msg->data.resize(400000, 'x');
+    for (int i = 0; i < 10; ++i) { if (r.Capture(id, msg, msg->data.size())) break; Sleep(.01); }
+    Recorder::Safety fault; fault.raw = 4; r.ObserveSafety(fault);
+    const auto event = WaitComplete(archive);
+    r.Stop();
+    const auto summary = YAML::LoadFile((event / "summary.json").string());
+    Check(summary["disk_limited"].as<bool>() && summary["status"].as<std::string>() == "partial" &&
+          summary["closed_segments"].size() == 0 && r.GetStats().rejected_disk == 1 &&
+          r.GetStats().written == 0, "配额截断未如实记录");
+    std::uint64_t bytes = 0;
+    for (const auto& item : fs::recursive_directory_iterator(archive))
+        if (item.is_regular_file()) bytes += item.file_size();
+    Check(bytes <= o.disk_mb * MiB && fs::file_size(foreign) == MiB, "事件目录超限或误删文件");
+    fs::resize_file(foreign, 2 * MiB);
+    Recorder full(o, archive.string(), "");
+    Check(full.Start(), "满盘测试启动失败");
+    full.ObserveSafety(fault);
+    for (int i = 0; i < 100 && !full.GetStats().rejected_disk; ++i) Sleep(.02);
+    full.Stop();
+    Check(full.GetStats().rejected_disk == 1 && !full.GetStats().writer_errors, "满盘应只拒绝采集");
+}
 void RetentionAndFailureIsolation() {
     Fixture f; auto o = Options(); o.max_events = 1;
     auto archive = f.root / "archive";
@@ -359,7 +412,7 @@ int main(int argc, char** argv) {
         Check(std::abs(IncidentAgeSeconds(1000000000, 800000000) - .2) < 1e-9, "stale observation age changed");
         if (argc == 3 && std::string(argv[1]) == "--crash-fixture") { CrashFixture(argv[2]); return 1; }
         MaskedFaultAndReadback(); FrameSupplyFaultReadback(); SuppressedRadarEvidence(); BoundedAdmissionAndSlowWriter(); IndependentTimeouts();
-        ExportBudgetAndMergedFaults(); RetentionAndFailureIsolation();
+        ExportBudgetAndMergedFaults(); ArchiveBudget(); RetentionAndFailureIsolation();
         std::cout << "incident_recorder_test passed\n"; return 0;
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

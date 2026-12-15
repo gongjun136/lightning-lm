@@ -33,7 +33,8 @@ class LocalizationLockingTestPeer {
         loc.lidar_loc_ = std::make_shared<LidarLoc>();
         loc.pgo_ = std::make_shared<PGO>();
         auto configure = [&]() {
-            char file[] = "/tmp/loc_livox_time_XXXXXX";
+            auto pattern = (std::filesystem::temp_directory_path() / "loc_livox_time_XXXXXX").string();
+            auto* file = pattern.data();
             const int fd = mkstemp(file);
             if (fd < 0) return false;
             close(fd);

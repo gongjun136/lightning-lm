@@ -7,9 +7,9 @@ import sys
 import tempfile
 import yaml
 
-if len(sys.argv) != 5:
+if len(sys.argv) != 3:
     sys.exit("请使用 arm-release.sh stage 准备发布输入")
-workspace, sha, release, map_name = sys.argv[1:]
+workspace, sha = sys.argv[1:]
 dependencies = Path(workspace).resolve(strict=True) / "src"
 repo = Path(__file__).resolve().parents[2]
 os.environ.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1", GIT_ALLOW_PROTOCOL="file",
@@ -46,11 +46,11 @@ def tar(cwd, name, *entries):
         "-czf", Path.cwd() / name, *entries, cwd=cwd)
 
 
-def check_tri_profile(site, tmp):
+def check_tri_profile(lm, tmp):
     # The common profile is shared with the four-sensor layout. Resolve the
-    # packaged copy in isolation without reading or packaging a vehicle file.
-    script_dir = site / "runtime/scripts"
-    registry = site / "runtime/config/sany/calibrations.yaml"
+    # source copy in isolation without reading or packaging a vehicle file.
+    script_dir = lm / "scripts"
+    registry = lm / "config/sany/calibrations.yaml"
     profiles = yaml.safe_load(registry.read_bytes())["vehicles"]
     if not profiles:
         raise ValueError("未找到车辆配置")
@@ -59,7 +59,7 @@ def check_tri_profile(site, tmp):
     vehicle = tmp / "fixture.yaml"
     for vin in profiles:
         vehicle.write_text(yaml.safe_dump({"VIN": vin, "LIDAR": "MASTER AND SLAVE"}))
-        cfg = resolve(site / "site/localization.yaml", vehicle, registry)
+        cfg = resolve(lm / "config/sany/localization.yaml", vehicle, registry)
         multi = cfg["multi_lidar"]
         load = multi["adaptive_load"]
         if (required_radar_roles(cfg) != ["front", "left", "right"] or
@@ -97,20 +97,15 @@ with tempfile.TemporaryDirectory(prefix="stage-", dir=Path.cwd()) as tmp:
         raise ValueError("Point3Value 消息接口不匹配")
     run("python3", "-B", lm / "scripts/check_workspace_repos.py", "--workspace", ws)
     run("python3", "-B", lm / "scripts/check_diagnostic_contract.py")
-    site = ws / "pkg"
-    run("python3", "-B", lm / "scripts/prepare_sany_dual_core_site.py", "--runtime-only",
-        "--output", site, "--release-dir", release, "--map-name", map_name)
-    entry = (site / "run_loc.sh").read_text()
-    if "/src/" in entry or release + "/runtime" not in entry or any(p.is_symlink() for p in site.rglob("*")):
-        raise ValueError("启动入口必须仅依赖运行包")
-    for key in ["site/localization.yaml", "runtime/config/sany/localization.yaml"]:
-        if (site / key).read_bytes() != (lm / "config/sany/localization.yaml").read_bytes():
-            raise ValueError(f"运行配置与源码不一致 {key}")
-    for file in site.rglob("*"):
-        if file.suffix in {".sh", ".bash"}:
-            run("bash", "-n", file)
-        if file.suffix == ".py":
-            compile(file.read_bytes(), str(file), "exec")
-    check_tri_profile(site, ws)
-    tar(site, "site.tgz", "site", "runtime", "run_loc.sh")
+    for rel in ("config/sany/orin_cpu_roles.bash", "scripts/run_sany_lidar_loc.sh",
+                "scripts/run_sany_ins_only.sh", "scripts/diagnose_localization.sh",
+                "scripts/deploy/run_loc.sh", "scripts/deploy/run_lidar.sh",
+                "scripts/deploy/switch_release.sh", "scripts/deploy/env.bash",
+                "scripts/deploy/site.bash"):
+        run("bash", "-n", lm / rel)
+    for rel in ("scripts/resolve_sany_config.py", "scripts/summarize_run_config.py",
+                "scripts/diagnose_localization.py", "scripts/rotate_runs.py"):
+        file = lm / rel
+        compile(file.read_bytes(), str(file), "exec")
+    check_tri_profile(lm, ws)
     tar(ws, "src.tgz", "src")

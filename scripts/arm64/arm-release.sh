@@ -10,18 +10,17 @@ image_id=sha256:62ddbd8edabe9d28ea71dd1082dc148163d63413eaee5180d160778b12c8fb13
 name=lightning-arm64-build
 arm_lib_dirs=/opt/third_party/tinyxml2-9.0.0/lib:/opt/third_party/openssl-3.0.2/lib
 recipes=(cross.sh package.sh elf.py loc-job.sh runtime-test.sh)
-inputs=(git geo.tgz src.tgz site.tgz commit "${recipes[@]}" runtime-tests.txt)
+inputs=(git geo.tgz src.tgz commit "${recipes[@]}" runtime-tests.txt)
 usage() {
     cat <<'EOF'
 在定位仓库根目录运行 bash scripts/arm64/arm-release.sh <命令>。
-  stage  <GitHub完整SHA> <域控版本目录> <地图目录名> <本机测试证据目录>
+  stage  <GitHub完整SHA> <本机测试证据目录>
   build  <stage输出的批次目录> <重新核对的GitHub完整SHA>
   verify <build输出的产物目录> <重新核对的GitHub完整SHA>
 
 每步操作前核对目标分支最新提交。stage 使用当前提交的干净检出和
 workspace.repos 锁定的四个本地依赖。证据目录需提供 source-commit.txt
-和该提交通过原生测试的 ctest.log。域控版本目录形如
-/home/nvidia/Sany/deployments/<版本>，地图只传目录名。
+和该提交通过原生测试的 ctest.log。运行包不包含站点入口或地图选择。
 ARM64_WORKSPACE 指定含 src/ 依赖的工作区，默认从仓库所在工作区查找。
 ARM64_CACHE 默认为 ~/.cache/lightning-lm/arm64，可放在仓库外的 Linux 文件系统。
 ARM64_HOST_GIT 默认为本机 git，ARM64_GEO_ARCHIVE 默认为缓存目录中的 geo.tgz
@@ -54,19 +53,19 @@ local_docker() {
         die '未核验到指定的 geacx2_aarch64/ubuntu22.04:v1.3 交叉镜像'
 }
 stage() (
-    [[ $# == 4 ]] || die 'stage 需要 SHA、版本目录、地图目录名和本机测试证据目录'
-    local sha=$1 release=$2 map=$3 evidence batch workspace host_git geo
+    [[ $# == 2 ]] || die 'stage 需要完整 SHA 和本机测试证据目录'
+    local sha=$1 evidence batch workspace host_git geo
     check_sha "$sha"
     check_checkout "$sha"
-    evidence=$(realpath -e "$4")
+    evidence=$(realpath -e "$2")
     check_evidence "$evidence" "$sha"
-    [[ $release =~ ^/home/nvidia/Sany/deployments/[a-zA-Z0-9_-]+$ ]] || die '域控版本目录无效'
     [[ $cache != "$repo" && $cache != "$repo/"* ]] || die '构建缓存须放在源码仓库外'
     workspace=${ARM64_WORKSPACE:-$repo/../..}
     if [[ -z ${ARM64_WORKSPACE:-} && ! -d $workspace/src/common_msgs ]]; then
         workspace=$repo/../lightning_lm_ws
     fi
     workspace=$(realpath -e "$workspace")
+    python3 -B "$repo/scripts/check_workspace_repos.py" --workspace "$workspace"
     host_git=$(realpath -e "${ARM64_HOST_GIT:-$(command -v git)}")
     geo=${ARM64_GEO_ARCHIVE:-$cache/geo.tgz}
     [[ -f $geo ]] || die '请用 ARM64_GEO_ARCHIVE 指定 GeographicLib 1.52 ARM64 离线包'
@@ -83,7 +82,7 @@ stage() (
 f3832ef649b3b67fba0d17c1a7047ead04192b29f46ab02b44151e406b2e8cde  geo.tgz
 HASHES
     printf '%s\n' "$sha" >commit
-    python3 -B "$here/stage.py" "$workspace" "$sha" "$release" "$map"
+    python3 -B "$here/stage.py" "$workspace" "$sha"
     for f in "${recipes[@]}"; do cp "$here/$f" .; done
     python3 -I -B "$here/verify-arm64-temp.py" --list-tests > runtime-tests.txt
     for f in ./*.sh; do bash -n "$f"; done

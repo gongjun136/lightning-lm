@@ -13,7 +13,7 @@ cd "$BUILD_ROOT/input"
     die '编译工作区已存在或输入输出目录异常'
 printf '%s  inputs.sha256\n' "$INPUT_SHA" | sha256sum --strict -c -
 sha256sum --strict --quiet -c inputs.sha256
-for f in git geo.tgz src.tgz site.tgz commit cross.sh package.sh elf.py loc-job.sh runtime-test.sh runtime-tests.txt; do
+for f in git geo.tgz src.tgz commit cross.sh package.sh elf.py loc-job.sh runtime-test.sh runtime-tests.txt; do
     [[ -f "$f" && ! -L "$f" &&
        $(awk -v f="$f" '$2==f || $2=="*"f {n++} END {print n+0}' inputs.sha256) == 1 ]] ||
         die "发布输入缺失或清单记录不唯一：$f"

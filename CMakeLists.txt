@@ -36,13 +36,47 @@ list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
 include(cmake/packages.cmake)
 add_definitions(-DROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/") # 设置项目根目录路径
 
-install(DIRECTORY config
-        DESTINATION lib/${PROJECT_NAME}/
-)
-install(PROGRAMS scripts/diagnose_localization.sh scripts/diagnose_localization.py scripts/match_failure_birdseye.py
+# 统一由 CMake 将运行配置、脚本、轮转器与部署入口模板安装进 install/lightning_lm/share/lightning_lm/，
+# 与源码仓相对结构保持一致，发版产物只需一个自包含的 install/ 目录。
+install(FILES
+        config/sany/localization.yaml
+        config/sany/calibrations.yaml
+        config/sany/orin_cpu_roles.bash
+        DESTINATION share/${PROJECT_NAME}/config/sany)
+install(FILES
+        scripts/config/sany_localization_record_qos.yaml
+        DESTINATION share/${PROJECT_NAME}/scripts/config)
+install(PROGRAMS
+        scripts/run_sany_lidar_loc.sh
+        scripts/run_sany_ins_only.sh
+        scripts/diagnose_localization.sh
+        scripts/diagnose_localization.py
+        scripts/match_failure_birdseye.py
         scripts/compute_profile_report.py
-        DESTINATION lib/${PROJECT_NAME})
-install(FILES scripts/diagnose_contract.json scripts/localization_log_events.py scripts/diagnostic_summary.py scripts/diagnostic_history_layout.py scripts/translation_diagnostics.py scripts/overlap_diagnostics.py scripts/radar_input_diagnostics.py DESTINATION lib/${PROJECT_NAME})
+        scripts/rotate_runs.py
+        DESTINATION share/${PROJECT_NAME}/scripts)
+install(FILES
+        scripts/resolve_sany_config.py
+        scripts/summarize_run_config.py
+        scripts/monitor_pose_vel_silence.py
+        scripts/monitor_process_resources.py
+        scripts/diagnose_contract.json
+        scripts/localization_log_events.py
+        scripts/diagnostic_summary.py
+        scripts/diagnostic_history_layout.py
+        scripts/translation_diagnostics.py
+        scripts/overlap_diagnostics.py
+        scripts/radar_input_diagnostics.py
+        DESTINATION share/${PROJECT_NAME}/scripts)
+install(PROGRAMS
+        scripts/deploy/run_loc.sh
+        scripts/deploy/run_lidar.sh
+        scripts/deploy/switch_release.sh
+        DESTINATION share/${PROJECT_NAME}/deploy)
+install(FILES
+        scripts/deploy/env.bash
+        scripts/deploy/site.bash
+        DESTINATION share/${PROJECT_NAME}/deploy)
 
 # Keep the offline analyzer synchronized with the actual Safety producer. This
 # check also runs in builds with BUILD_TESTING disabled; updating the manifest
@@ -91,6 +125,9 @@ if(diagnostic_git_ref)
 endif()
 string(TIMESTAMP LIGHTNING_DIAGNOSTIC_BUILT_AT "%Y-%m-%dT%H:%M:%SZ" UTC)
 configure_file(cmake/diagnostic_build_info.h.in generated/diagnostic_build_info.h @ONLY)
+configure_file(cmake/release_meta.env.in generated/release_meta.env @ONLY)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/generated/release_meta.env"
+        DESTINATION share/${PROJECT_NAME})
 
 # Apply architecture-specific options only to Lightning sources.
 if (LIGHTNING_CPU_COMPILE_OPTIONS)
