@@ -1,4 +1,5 @@
 #include <pcl/common/transforms.h>
+#include <omp.h>
 #include "utils/thread_scheduling.h"
 #include "common/imu_body_velocity.h"
 #include <yaml-cpp/yaml.h>
@@ -748,6 +749,7 @@ LaserMapping::RunStatus LaserMapping::RunDetailed() {
         kf_.ChangeX(safe_state);
         ResetWheelSpeedIntegrationBridge(measures_.lidar_end_time_);
         p_imu_->ResetIntegrationBridge(measures_.imu_.back(), measures_.lidar_end_time_, safe_state);
+        ++integration_reset_generation_;
         RebuildHighFrequencyState();
         last_lidar_time_ = measures_.lidar_begin_time_;
         last_tracking_healthy_ = false;
@@ -1808,11 +1810,8 @@ void LaserMapping::ObsModel(NavState &s, ESKF::CustomObservationModel &obs) {
             Mat3f R_wl = (s.rot_.matrix() * offset_R_lidar_fixed_).cast<float>();
             Vec3f t_wl = (s.rot_ * offset_t_lidar_fixed_ + s.pos_).cast<float>();
 
-#pragma omp parallel num_threads(lio_parallel_threads_)
-            {
-            threading::ApplyOnlineParallelWorkerPolicy();
-#pragma omp for schedule(static)
-            for (std::int64_t raw_index = 0; raw_index < cnt_pts; ++raw_index) {
+            // 只并行读 IVox 和按点写入独立槽位。离开并行区后仍按原点序压缩、归并并更新地图。
+            const auto match_point = [&](std::int64_t raw_index) {
                 const std::size_t i = static_cast<std::size_t>(raw_index);
                 PointType &point_lidar = scan_down_lidar_->points[i];
                 PointType &point_world = scan_down_world_->points[i];
@@ -1855,7 +1854,27 @@ void LaserMapping::ObsModel(NavState &s, ESKF::CustomObservationModel &obs) {
                         point_selected_surf_[i] = false;
                     }
                 }
+            };
+            const bool dual = threading::DualCoreTracking();
+            const int search_threads = dual ? threading::DualCoreLioMatchThreads() : lio_parallel_threads_;
+            bool team_ok = true;
+#pragma omp parallel num_threads(search_threads) reduction(&& : team_ok)
+            {
+                // OpenMP 可能在预热后更换线程。失败的工作线程不接触点云，退出并行区后重算。
+                try {
+                    threading::ApplyOnlineParallelWorkerPolicy();
+                    team_ok = !dual || omp_get_num_threads() == search_threads;
+                } catch (const std::exception&) {
+                    team_ok = false;
+                }
+#pragma omp for schedule(static)
+                for (std::int64_t i = 0; i < cnt_pts; ++i) {
+                    if (team_ok) match_point(i);
+                }
             }
+            if (!team_ok) {
+                LOG_FIRST_N(ERROR, 1) << "event=LOC_LIO_SERIAL_FALLBACK 并行搜索组异常，按原顺序重算近邻";
+                for (std::int64_t i = 0; i < cnt_pts; ++i) match_point(i);
             }
         },
         "    ObsModel (Lidar Match)");

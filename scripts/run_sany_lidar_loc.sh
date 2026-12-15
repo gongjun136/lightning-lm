@@ -82,6 +82,7 @@ dual_core="${LIGHTNING_LM_ORIN_DUAL_CORE:-0}"
 if [[ "$dual_core" == 1 ]]; then
   export LIGHTNING_LM_CPU_AFFINITY=10-11 LIGHTNING_LM_BACKGROUND_CPUS=11
   export LIGHTNING_LM_SENSOR_CPUS=10 LIGHTNING_LM_OUTPUT_CPUS=11 LIGHTNING_LM_EXECUTOR_CPUS=11
+  export LIGHTNING_LM_LIO_MATCH_THREADS="${LIGHTNING_LM_LIO_MATCH_THREADS:-2}"
   export LIGHTNING_LM_LIO_THREADS=1 LIGHTNING_LM_NDT_THREADS="${LIGHTNING_LM_NDT_THREADS:-2}" LIGHTNING_LM_SOLID_CPU_AFFINITY=0-9
   export OMP_NUM_THREADS=1 OMP_DYNAMIC=false OMP_PROC_BIND=false OMP_WAIT_POLICY=PASSIVE OPENBLAS_NUM_THREADS=1
 fi
@@ -140,6 +141,7 @@ Useful environment variables:
                               Skip high-rate diagnostic I/O: 1=yes, 0=no
                               (mode default: diagnostic=0, production=1)
   LIGHTNING_LM_LIO_THREADS    Override compute_budget.lio_threads (SANY default: 1)
+  LIGHTNING_LM_LIO_MATCH_THREADS  双核模式 LIO 近邻搜索线程数，默认 2，设为 1 可关闭辅助线程。
   LIGHTNING_LM_NDT_THREADS    覆盖 NDT 线程数。双核模式允许 1 或 2，默认 2。
   LIGHTNING_LM_NDT_MAX_POINTS Override NDT point cap only; LIO budgets come from YAML
   LIGHTNING_LM_RESOURCE_PROFILE
@@ -295,6 +297,9 @@ command -v timeout >/dev/null 2>&1 || fail "timeout is unavailable."
 command -v python3 >/dev/null 2>&1 || fail "python3 is unavailable."
 command -v setsid >/dev/null 2>&1 || fail "setsid is unavailable."
 [[ "$dual_core" == 0 || "$dual_core" == 1 ]] || fail "LIGHTNING_LM_ORIN_DUAL_CORE 只能为 0 或 1。"
+if [[ "$dual_core" == 1 && ! "$LIGHTNING_LM_LIO_MATCH_THREADS" =~ ^[12]$ ]]; then
+  fail "双核模式 LIGHTNING_LM_LIO_MATCH_THREADS 只能为 1 或 2。"
+fi
 if [[ "$dual_core" == 1 && ! "$LIGHTNING_LM_NDT_THREADS" =~ ^[12]$ ]]; then
   fail "双核模式 LIGHTNING_LM_NDT_THREADS 只能为 1 或 2。"
 fi
@@ -659,6 +664,7 @@ wait_for_inputs || fail "required sensor deliveries are unavailable; see ${run_d
   echo "reduce_nonessential_overhead=${reduce_nonessential_overhead}"
   echo "lio_threads_override=${LIGHTNING_LM_LIO_THREADS:-<from-config>}"
   echo "speed_smoothing_shadow_requested=${LIGHTNING_LM_SPEED_SMOOTHING_SHADOW:-0}"
+  if [[ "$dual_core" == 1 ]]; then echo "lio_match_threads=$LIGHTNING_LM_LIO_MATCH_THREADS"; fi
   echo "ndt_threads_override=${LIGHTNING_LM_NDT_THREADS:-<from-config>}"
   echo "ndt_max_points_override=${LIGHTNING_LM_NDT_MAX_POINTS:-<from-config>}"
   echo "solid_icp_workers_override=${LIGHTNING_LM_SOLID_ICP_WORKERS:-<from-config>}"

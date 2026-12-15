@@ -268,6 +268,8 @@ class LaserMapping {
     double GetLastFrameBeginTime() const { return measures_.lidar_begin_time_; }
     /// 获取当前同步帧扫描结束时间（s）。
     double GetLastFrameEndTime() const { return measures_.lidar_end_time_; }
+    /// 仅在断流引起积分重接时递增。读取和更新均在传感器线程。
+    std::uint64_t GetIntegrationResetGeneration() const { return integration_reset_generation_; }
     /// 定位入口在 LIO 初始化后复制已校验的比例，两个实例各自管理点云缓存。
     double GetLivoxPointTimeScale() const { return preprocess_->LivoxPointTimeScale(); }
     /// 获取主雷达至 IMU 的固定旋转。
@@ -533,6 +535,7 @@ class LaserMapping {
     double last_lidar_filter_wheel_timestamp_ = std::numeric_limits<double>::lowest();  ///< 点云时刻 ESKF 最近使用的轮速观测时间（s）。
     double last_imu_filter_wheel_timestamp_ = std::numeric_limits<double>::lowest();  ///< 高频 IMU ESKF 最近使用的轮速观测时间（s）。
 
+    std::uint64_t integration_reset_generation_ = 0;
     double last_lidar_time_ = 0;  ///< 上一帧激光雷达时间戳（用于时间同步和断流检测）
 
     // ESKF 输入与输出。

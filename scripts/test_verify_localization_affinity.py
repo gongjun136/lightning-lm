@@ -64,6 +64,38 @@ class AffinityTest(unittest.TestCase):
         self.thread(2, "loc_output", "11", 6)
         self.assertFalse(self.check(dual_core=True, ndt_threads=2))
 
+    def test_lio_match_worker_count_mask_and_priority(self):
+        self.thread(1, "loc_sensor", "10")
+        self.thread(2, "loc_output", "11")
+        self.thread(3, "loc_executor", "11")
+        self.thread(4, "loc_match", "11", 8)
+        self.thread(5, "loc_ndt_worker", "10", 5)
+        self.thread(6, "loc_rx", "10")
+        mode = dict(dual_core=True, sensor_executor=True, ndt_threads=2)
+        self.assertTrue(self.check(**mode))
+        self.assertTrue(self.check(**mode, lio_match_threads=1))
+        self.assertFalse(self.check(**mode, lio_match_threads=2))
+
+        for mask, nice in (("10", 5), ("10-11", 5), ("11", 4)):
+            with self.subTest(mask=mask, nice=nice):
+                self.thread(7, "loc_lio_worker", mask, nice)
+                self.assertFalse(self.check(**mode))
+                self.assertFalse(self.check(**mode, lio_match_threads=2))
+        self.thread(7, "loc_lio_worker", "11", 5)
+        self.assertTrue(self.check(**mode))
+        self.assertTrue(self.check(**mode, lio_match_threads=2))
+        self.assertFalse(self.check(**mode, lio_match_threads=1))
+
+        # loc_match 的 nice 为 8，下面仅 LIO 辅助线程与关键线程的相对优先级不合格。
+        self.thread(2, "loc_output", "11", 5)
+        self.assertFalse(self.check(**mode))
+        self.thread(2, "loc_output", "11")
+        self.thread(3, "loc_executor", "11", 6)
+        self.assertFalse(self.check(**mode, lio_match_threads=2))
+        self.thread(3, "loc_executor", "11")
+        self.thread(8, "loc_lio_worker", "11", 5)
+        self.assertFalse(self.check(**mode, lio_match_threads=2))
+
     def test_sensor_executor_and_tum_writer(self):
         self.thread(1, "loc_sensor", "10")
         self.thread(2, "loc_output", "11")
@@ -98,6 +130,7 @@ class AffinityTest(unittest.TestCase):
         self.thread(2, "loc_output", "11")
         self.thread(3, "loc_executor", "11")
         self.thread(4, "loc_match", "0-9")
+        self.thread(5, "loc_lio_worker", "0-9")
         self.assertTrue(self.check())
         self.assertFalse(self.check(dual_core=True))
 

@@ -382,6 +382,15 @@ lidar_loc:
   init_with_fp: false
   min_init_confidence: 0.5
   min_tracking_confidence: 0.4
+  # 仅固定前主雷达正常跟踪。候选框以主雷达为原点，按初始车体系前、左、上，单位米。
+  # apply 仅剔除具有随车运动证据的 NDT 输入点，shadow 只统计，disabled 关闭。
+  implement_echo_filter:
+    mode: apply
+    # sw956e 使用动臂、摇臂和转向采集值。none 仅用四帧随车运动判别。
+    # 角度与扫描末时间的间隔超过 80 ms 或两路相差超过 40 ms 时回退。
+    vehicle_model: sw956e
+    min_body: [0.9, -1.643, 0.15]
+    max_body: [3.1, 1.643, 1.6]
   # 只关闭正常跟踪的重合率拒绝；初始化和全局重定位仍执行原检查。
   map_overlap_check_enabled: false
   # 仅正常跟踪的地图/里程计竖直轴夹角；初始化与重定位仍使用原余弦阈值。
@@ -417,6 +426,8 @@ relocalization:
     max_rotation_correction_deg: 10.0
   database_subdirectory: btc_relocalization
   lost_frame_threshold: 5
+  # 仅在 LIO 断流重接 IMU 积分后生效，正常排队和单次匹配失败不触发。
+  reacquire_after_lio_reset: true
   query_submap_sizes:
   - 5
   - 10

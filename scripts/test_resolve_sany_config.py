@@ -87,7 +87,7 @@ class SanyConfigTest(unittest.TestCase):
         (repo / "scripts").mkdir()
         (repo / "scripts/run_sany_lidar_loc.sh").write_text(
             'printf "%s\\n" "$LIGHTNING_LM_RUN_MODE" "$LIGHTNING_LM_ORIN_DUAL_CORE" '
-            '"$LIGHTNING_LM_LIO_THREADS" "$LIGHTNING_LM_NDT_THREADS" "$LIGHTNING_LM_CONFIG" '
+            '"$LIGHTNING_LM_LIO_THREADS" "$LIGHTNING_LM_LIO_MATCH_THREADS" "$LIGHTNING_LM_NDT_THREADS" "$LIGHTNING_LM_CONFIG" '
             '"$LIGHTNING_LM_INSTALL_SETUP" "$SANY_MAP_PATH" "$SANY_RECORD_BAG" "$1"\n')
         workspace = root / ".config/sany"
         workspace.mkdir(parents=True)
@@ -96,7 +96,7 @@ class SanyConfigTest(unittest.TestCase):
                                 env={"HOME": str(root), "PATH": "/usr/bin:/bin"},
                                 check=True, text=True, capture_output=True)
         self.assertEqual(result.stdout.splitlines(), [
-            "production", "1", "1", "2", str(path), str(release / "install/setup.bash"),
+            "production", "1", "1", "2", "2", str(path), str(release / "install/setup.bash"),
             str(root / "maps/test_map"), "0", "probe"])
 
     def test_dual_core_site_preserves_custom_tracking_and_budgets(self):

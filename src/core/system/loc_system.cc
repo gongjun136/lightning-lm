@@ -6,6 +6,7 @@
 #include "core/system/imu_qos.h"
 #include "core/system/published_tum_writer.h"
 #include "common/imu_body_velocity.h"
+#include "common/sany_implement_angles_wire.h"
 #include "common/sany_wheel_speed_wire.h"
 #include "diagnostic_build_info.h"
 
@@ -584,6 +585,23 @@ bool LocSystem::Init(const std::string &yaml_path, const std::string &map_path_o
                   << wheel_speed_scale_mps_per_rpm_ << " m/s/rpm";
     } else {
         LOG(WARNING) << "event=LOC_CAN_DISABLED 已禁用轮速观测，使用激光与 IMU 定位";
+    }
+
+    if (loc_->ImplementAnglesEnabled()) {
+        // 同轮速复用传感器回调组。只传源端时间和原始读数，由定位模块判定样本有效期。
+        const auto angle_qos = rclcpp::QoS(rclcpp::KeepLast(10)).best_effort().durability_volatile();
+        implement_angles_sub_ = node_->create_subscription<geosun_msgs::msg::Point3Value>(
+            "/Boom_Bkt_angle", angle_qos, [this](const geosun_msgs::msg::Point3Value& message) {
+                SanyImplementAnglesWire sample;
+                if (!DecodeSanyImplementAngles(message, sample)) return;
+                loc_->ProcessImplementAngles(sample.stamp, sample.daa1_deg, sample.ade_deg);
+            }, sensor_options);
+        implement_steering_sub_ = node_->create_subscription<geosun_msgs::msg::AngleSensor>(
+            "/Angle_sensor_topic", angle_qos, [this](const geosun_msgs::msg::AngleSensor& message) {
+                SanyImplementSteeringWire sample;
+                if (!DecodeSanyImplementSteering(message, sample)) return;
+                loc_->ProcessImplementSteering(sample.stamp, sample.steering_mv);
+            }, sensor_options);
     }
 
     // 阶段 6：建立业务输出并注册算法回调。

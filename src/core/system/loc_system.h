@@ -13,6 +13,8 @@
 #include <map>
 #include <tf2_ros/transform_broadcaster.h>
 #include <geometry_msgs/msg/pose_stamped.hpp>
+#include <geosun_msgs/msg/angle_sensor.hpp>
+#include <geosun_msgs/msg/point3_value.hpp>
 #include <geosun_msgs/msg/safety.hpp>
 #include <geosun_msgs/msg/spe_thr_can4.hpp>
 #include <nav_msgs/msg/path.hpp>
@@ -343,6 +345,8 @@ class LocSystem {
     rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_sub_ = nullptr;  ///< 接收 IMU 消息的 ROS 订阅器。
     std::vector<rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr> cloud_subs_;  ///< 按雷达配置保存的 PointCloud2 订阅器。
     rclcpp::Subscription<livox_ros_driver2::msg::CustomMsg>::SharedPtr livox_sub_ = nullptr;  ///< 接收 Livox CustomMsg 的 ROS 订阅器。
+    rclcpp::Subscription<geosun_msgs::msg::Point3Value>::SharedPtr implement_angles_sub_;
+    rclcpp::Subscription<geosun_msgs::msg::AngleSensor>::SharedPtr implement_steering_sub_;
     rclcpp::GenericSubscription::SharedPtr wheel_speed_sub_ = nullptr;  ///< 接收 CAN 转速与扭矩的通用 ROS 订阅器。
 
     std::unique_ptr<functional_safety::HeartbeatPublisher> heartbeat_;  ///< 独立发布功能安全心跳并记录有效工作进度。

@@ -16,6 +16,7 @@
 #include "common/timestamp_gate.h"
 #include "core/lio/laser_mapping.h"
 #include "core/localization/localization_result.h"
+#include "core/localization/lidar_loc/implement_echo_filter.h"
 #include "core/system/async_message_process.h"
 #include "utils/compute_profiling.h"
 
@@ -177,6 +178,10 @@ class Localization {
      */
     void ProcessIMUMsg(IMUPtr imu);
 
+    bool ImplementAnglesEnabled() const;
+    void ProcessImplementAngles(double stamp_sec, double daa1_deg, double ade_deg);
+    void ProcessImplementSteering(double stamp_sec, double steering_mv);
+
     /**
      * @brief 将 CAN 换算的车体纵向速度交给前端，并更新静止检测使用的轮速历史。
      * @param timestamp 与 IMU 同一时间基准的传感器时间，单位秒。
@@ -232,8 +237,8 @@ class Localization {
         bool publication_eligible = true;  ///< 该帧是否满足点云发布的雷达数量与主雷达要求。
         std::chrono::steady_clock::time_point primary_received_at{};  ///< 可关联主雷达帧的单调时钟到达时刻；默认值表示未找到，不能计算端到端耗时。
         std::chrono::steady_clock::time_point enqueued_at{};  ///< 启用计算剖析时记录的单调时钟入队时刻；默认值表示未测量排队耗时。
-        double scan_interval = 0.0;  ///< 入队时保存当前帧扫描时长，异步匹配使用同一帧的时间。
         std::size_t degraded_ndt_limit = 0;  ///< 入队时确定的本帧降载上限，避免异步读到下一帧的档位。
+        ImplementEchoFrame echo_frame;  ///< 本帧末的里程计及主雷达初始车体轴。
     };
     /**
      * @brief 执行一帧地图匹配，将匹配结果连接到点云发布和 PGO 融合。

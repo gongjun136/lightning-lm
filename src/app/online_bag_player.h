@@ -105,6 +105,23 @@ class OnlineBagPlayer {
             });
         }
 
+        if (root["lidar_loc"] && root["lidar_loc"]["implement_echo_filter"]) {
+            const auto echo = root["lidar_loc"]["implement_echo_filter"];
+            if (echo["vehicle_model"].as<std::string>("none") == "sw956e" &&
+                echo["mode"].as<std::string>("disabled") != "disabled") {
+                auto forward = [&](const char* topic, const char* type) {
+                    auto pub = node_->create_generic_publisher(topic, type, rclcpp::SensorDataQoS());
+                    bag_->AddHandle(topic, [pub](const RosbagIO::MsgType& msg) {
+                        rclcpp::SerializedMessage data(*msg->serialized_data);
+                        pub->publish(data);
+                        return rclcpp::ok();
+                    });
+                };
+                forward("/Boom_Bkt_angle", "geosun_msgs/msg/Point3Value");
+                forward("/Angle_sensor_topic", "geosun_msgs/msg/AngleSensor");
+            }
+        }
+
         const bool multi_lidar = root["multi_lidar"] && root["multi_lidar"]["enabled"] &&
                                  root["multi_lidar"]["enabled"].as<bool>();
         if (multi_lidar) {

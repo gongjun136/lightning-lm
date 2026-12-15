@@ -1195,10 +1195,49 @@ class DiagnosisTest(unittest.TestCase):
 
     def test_two_thread_ndt_and_worker_role_are_in_tracking_config(self):
         self.log.write_text('I1028 21:10:58.002000 42] event=LOC_DUAL_CORE 双核定位 cpuset=10-11 '
-                            'ndt_threads=2 ndt_worker=10 relocalization=0-9\n')
+                            'ndt_threads=2 ndt_worker=10 lio_match_threads=2 lio_match_worker=11 relocalization=0-9\n')
         _, config = d.log_rows(self.log, d.MIB, [], dt.datetime(2026, 10, 28, tzinfo=dt.timezone.utc), [])
+        self.assertEqual(config['_tracking_affinity']['lio_match_worker'], '11')
+        self.assertNotIn('lio_match_error', config['_tracking_affinity'])
         self.assertEqual(config['_tracking_affinity']['ndt_worker'], '10')
         self.assertEqual(config['_tracking_affinity']['ndt_threads'], '2')
+
+    def test_lio_match_fallback_does_not_change_declared_thread_count(self):
+        self.log.write_text('I1028 21:10:58.002000 42] event=LOC_DUAL_CORE lio_match_threads=2 lio_match_worker=11\n'
+                            'event=LOC_LIO_SERIAL_FALLBACK 单线程搜索\n')
+        _, config = d.log_rows(self.log, d.MIB, [], dt.datetime(2026, 10, 28, tzinfo=dt.timezone.utc), [])
+        self.assertTrue(config['_tracking_affinity']['lio_serial_fallback_seen'])
+        self.assertEqual(config['_tracking_affinity']['lio_match_threads'], '2')
+
+    def test_implement_filter_keeps_observations_separate_from_failures(self):
+        self.log.write_text('I1028 21:10:58.002000 42] event=LOC_IMPLEMENT_CONFIG 作业装置回波过滤 mode=apply fixed_front=1\n'
+                            'I1028 21:10:58.102000 42] event=LOC_IMPLEMENT_FILTER 前雷达作业装置回波判别 '
+                            'reason=applied candidates=422 supported=417 removed=417 background_gain_m=0.09 ndt_points=2501 accepted=1 '
+                            'removed_mask_lsb=fff\n')
+        _, config = d.log_rows(self.log, d.MIB, [], dt.datetime(2026, 10, 28, tzinfo=dt.timezone.utc), [])
+        echo = config['_implement_echo']
+        self.assertEqual((echo['mode'], echo['samples']), ('apply', 1))
+        self.assertEqual(echo['last']['removed'], 417)
+        self.assertAlmostEqual(echo['last']['background_gain_m'], 0.09)
+        self.assertNotIn('removed_mask_lsb', echo['last'])
+
+    def test_implement_model_counts_actual_samples_including_fallback(self):
+        self.log.write_text('I1028 21:10:58.002000 42] event=LOC_IMPLEMENT_CONFIG mode=apply vehicle_model=sw956e\n'
+                            'I1028 21:10:58.102000 42] event=LOC_IMPLEMENT_FILTER mechanism=expired removed=0\n'
+                            'I1028 21:10:58.202000 42] event=LOC_IMPLEMENT_FILTER mechanism=valid model_hits=80 '
+                            'predicted_support=73 added_support=11 angle_age_s=0.014 steering_age_s=0.009 removed=75\n')
+        _, config = d.log_rows(self.log, d.MIB, [], dt.datetime(2026, 10, 28, tzinfo=dt.timezone.utc), [])
+        echo = config['_implement_echo']
+        self.assertEqual(echo['vehicle_model'], 'sw956e')
+        self.assertEqual(echo['mechanism_samples'], {'expired': 1, 'valid': 1})
+        self.assertEqual(echo['last']['added_support'], 11)
+        self.assertAlmostEqual(echo['last']['angle_age_s'], 0.014)
+
+    def test_invalid_lio_match_worker_role(self):
+        self.log.write_text('I1028 21:10:58.002000 42] event=LOC_DUAL_CORE 双核定位 cpuset=10-11 '
+                            'lio_match_threads=2 lio_match_worker=10\n')
+        _, config = d.log_rows(self.log, d.MIB, [], dt.datetime(2026, 10, 28, tzinfo=dt.timezone.utc), [])
+        self.assertIn('lio_match_error', config['_tracking_affinity'])
 
     def test_dual_core_and_worker_failure_are_not_a_relocalization_acceptance(self):
         self.log.write_text('I1028 21:10:58.002000 42] event=LOC_DUAL_CORE 双核定位 cpuset=10-11 ndt_threads=1\n'

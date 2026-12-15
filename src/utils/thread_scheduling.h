@@ -24,6 +24,10 @@ bool ConfigureCurrentThread(const std::string& name, int nice_floor,
 // The optional Orin profile confines the whole tracking process to CPUs 10-11.
 bool DualCoreTracking();
 int DualCoreNdtThreads();
+// Only the read-only IVox correspondence search may borrow CPU 11.
+// Other LIO stages and point cloud preprocessing keep their original budget.
+int DualCoreLioMatchThreads();
+void ConfigureSensorThread();
 // Called once per team member, inside the NDT OpenMP parallel region.
 bool ConfigureNdtTeamMember();
 bool CheckEffectiveCpuset(const std::string& expected, std::string* error);

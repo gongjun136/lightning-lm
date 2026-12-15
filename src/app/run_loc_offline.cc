@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "common/options.h"
+#include "common/sany_implement_angles_wire.h"
 #include "core/lio/laser_mapping.h"
 #include "core/lio/multi_lidar_fusion.h"
 #include "core/localization/lidar_loc/lidar_loc.h"
@@ -656,7 +657,8 @@ int main(int argc, char** argv) {
                     lidar_loc->RequestGlobalRelocalization();
                 }
                 const auto start = std::chrono::steady_clock::now();
-                lidar_loc->ProcessCloud(scan, lio.GetCurrentLidarSelection().ndt_max_points);
+                lidar_loc->ProcessCloud(scan, lidar_loc->CaptureImplementFrame(lio, lo_state),
+                                        lio.GetCurrentLidarSelection().ndt_max_points);
                 lio.RecordTrackingMatchTime(lidar_loc->TrackingMatchSeconds());
                 const auto end = std::chrono::steady_clock::now();
                 const double processing_ms =
@@ -782,6 +784,32 @@ int main(int argc, char** argv) {
     });
 
     const auto topic_types = ReadBagTopicTypes(FLAGS_input_bag);
+    const auto has_type = [&](const char* topic, const char* type) {
+        const auto it = topic_types.find(topic);
+        return it != topic_types.end() && it->second == type;
+    };
+    if (lidar_loc->ImplementAnglesEnabled() &&
+        has_type("/Boom_Bkt_angle", "geosun_msgs/msg/Point3Value") &&
+        has_type("/Angle_sensor_topic", "geosun_msgs/msg/AngleSensor")) {
+        rosbag.AddHandle("/Boom_Bkt_angle", [&](const RosbagIO::MsgType& m) {
+            rclcpp::SerializedMessage data(*m->serialized_data);
+            geosun_msgs::msg::Point3Value msg;
+            rclcpp::Serialization<geosun_msgs::msg::Point3Value>().deserialize_message(&data, &msg);
+            SanyImplementAnglesWire a;
+            if (DecodeSanyImplementAngles(msg, a))
+                lidar_loc->ImplementInputsBuffer().ObserveAngles(a.stamp, a.daa1_deg, a.ade_deg);
+            return true;
+        });
+        rosbag.AddHandle("/Angle_sensor_topic", [&](const RosbagIO::MsgType& m) {
+            rclcpp::SerializedMessage data(*m->serialized_data);
+            geosun_msgs::msg::AngleSensor msg;
+            rclcpp::Serialization<geosun_msgs::msg::AngleSensor>().deserialize_message(&data, &msg);
+            SanyImplementSteeringWire a;
+            if (DecodeSanyImplementSteering(msg, a))
+                lidar_loc->ImplementInputsBuffer().ObserveSteering(a.stamp, a.steering_mv);
+            return true;
+        });
+    }
     if (lio.IsMultiLidarEnabled()) {
         for (const auto& sensor : lio.GetMultiLidarConfig().lidars) {
             if (IsLivoxCustomMsg(topic_types, sensor.lidar_topic)) {

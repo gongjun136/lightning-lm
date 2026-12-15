@@ -32,6 +32,14 @@ class AcceptanceDiagnosticsTest(unittest.TestCase):
         self.assertEqual(report['latest']['reason'], 'ambiguous')
         self.assertEqual(report['latest']['values']['distinct_passed'], 2)
 
+        self.assertIsNone(report['latest']['values']['retained_hypotheses'])
+        self.assertIsNone(report['latest']['values']['pending_confirmations'])
+        text += ' retained_hypotheses=2 pending_confirmations=0'
+        latest = diagnose.relocalization_acceptance_report([dict(text=text)])['latest']
+        self.assertEqual(latest['values']['retained_hypotheses'], 2)
+        self.assertEqual(latest['values']['pending_confirmations'], 0)
+        self.assertFalse(latest['accepted'])
+
     def test_propagated_support_not_new_retrieval(self):
         texts = ['event=LOC_RELOCALIZATION_HYPOTHESIS 候选通过 source=propagated candidate=-1 overlap=0.95',
                  'event=LOC_RELOCALIZATION_ACCEPTED 全局重定位已接受 confirmations=2 confirmation_source=fresh_retrieval']

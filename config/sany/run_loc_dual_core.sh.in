@@ -19,6 +19,8 @@ case "$LOCALIZATION_MODE" in
     export LIGHTNING_LM_RUN_MODE=production
     export LIGHTNING_LM_CONFIG="$LIGHTNING_LM_BUILD_WS/site/localization.yaml"
     export LIGHTNING_LM_ORIN_DUAL_CORE=1 LIGHTNING_LM_LIO_THREADS=1 LIGHTNING_LM_NDT_THREADS=2
+    # 只并行 LIO 的近邻搜索，设为 1 可回到原调度。
+    export LIGHTNING_LM_LIO_MATCH_THREADS="${LIGHTNING_LM_LIO_MATCH_THREADS:-2}"
     export XDG_RUNTIME_DIR="/run/user/$(id -u)"
     export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
     export SANY_VEHICLE_CONFIG="${SANY_VEHICLE_CONFIG:-/opt/conf/vehicle_config.yaml}"

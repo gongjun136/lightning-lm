@@ -52,8 +52,17 @@ int main(int argc, char** argv) {
         setenv("LIGHTNING_LM_LIO_THREADS", "2", 1);
         Require(!InitializeOnlineThreadPolicy(&error), "双核模式禁止多线程 LIO");
         setenv("LIGHTNING_LM_LIO_THREADS", "1", 1);
+        setenv("LIGHTNING_LM_LIO_MATCH_THREADS", "3", 1);
+        Require(!InitializeOnlineThreadPolicy(&error), "不能接受三个 LIO 近邻搜索线程");
+        const bool fallback = std::getenv("TEST_LIO_FALLBACK") != nullptr;
+        const bool single = std::getenv("TEST_LIO_SERIAL") != nullptr;
+        const int requested = (fallback || (ndt == 2 && !single)) ? 2 : 1;
+        if (requested == 2) setenv("LIGHTNING_LM_LIO_MATCH_THREADS", "2", 1);
+        else if (single) setenv("LIGHTNING_LM_LIO_MATCH_THREADS", "1", 1);
+        else unsetenv("LIGHTNING_LM_LIO_MATCH_THREADS");
         error.clear();
         if (!InitializeOnlineThreadPolicy(&error)) throw std::runtime_error(error);
+        Require(DualCoreLioMatchThreads() == requested, "近邻搜索预算或默认值错误");
         Require(DualCoreTracking(), "双核模式未生效");
         Require(DualCoreNdtThreads() == ndt, "NDT 线程数错误");
         auto expect = [](int cpu) {
@@ -64,8 +73,26 @@ int main(int argc, char** argv) {
         expect(11);
         std::thread sensor([&] {
             expect(11);
-            ApplyOnlineThreadRole(OnlineThreadRole::kSensor, "loc_sensor");
+            const int initial_nice = getpriority(PRIO_PROCESS, 0);
+            ConfigureSensorThread();
+            Require(DualCoreLioMatchThreads() == (fallback ? 1 : requested), "近邻搜索回退状态错误");
             expect(10);
+            for (int pass = 0; pass < 4; ++pass) {
+                int checked = 0;
+                #pragma omp parallel num_threads(DualCoreLioMatchThreads()) reduction(+:checked)
+                {
+                    ApplyOnlineParallelWorkerPolicy();
+                    const bool helper = omp_get_thread_num() != 0;
+                    cpu_set_t mask;
+                    char name[16]{};
+                    const int nice = getpriority(PRIO_PROCESS, 0);
+                    if (!sched_getaffinity(0, sizeof(mask), &mask) && CPU_COUNT(&mask) == 1 &&
+                        CPU_ISSET(helper ? 11 : 10, &mask) && (helper ? nice >= 5 : nice == initial_nice) &&
+                        !pthread_getname_np(pthread_self(), name, sizeof(name)) &&
+                        std::string(name) == (helper ? "loc_lio_worker" : "loc_sensor")) ++checked;
+                }
+                Require(checked == DualCoreLioMatchThreads(), "LIO 搜索工作组数量、优先级或绑核不符");
+            }
             std::thread inherited([&] {
                 expect(10);
                 cpu_set_t outside;

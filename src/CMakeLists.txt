@@ -37,6 +37,8 @@ add_library(${PROJECT_NAME}.libs SHARED
         core/localization/solid_relocalizer.cc
         core/localization/point_to_plane_registration.cc
         core/localization/lidar_loc/lidar_loc.cc
+        core/localization/lidar_loc/implement_echo_filter.cc
+        core/localization/lidar_loc/sw956e_model.cc
         core/localization/lidar_loc/relocalization_process.cc
         utils/relocalization_channel.cc
         core/localization/lidar_loc/pclomp/ndt_omp.cpp
@@ -162,6 +164,22 @@ if(BUILD_TESTING)
         core/localization/localization_dtc_monitor.cc)
     ament_target_dependencies(heartbeat_dtc_test rclcpp diagnostic_monitor_interfaces)
     add_test(NAME heartbeat_dtc_test COMMAND $<TARGET_FILE:heartbeat_dtc_test>)
+    add_executable(sany_implement_angles_wire_test test/sany_implement_angles_wire_test.cc)
+    ament_target_dependencies(sany_implement_angles_wire_test rclcpp geosun_msgs diagnostic_monitor_interfaces)
+    add_test(NAME sany_implement_angles_wire_test COMMAND $<TARGET_FILE:sany_implement_angles_wire_test>)
+
+    add_executable(sw956e_model_test test/sw956e_model_test.cc)
+    target_link_libraries(sw956e_model_test ${PROJECT_NAME}.libs ${third_party_libs})
+    add_test(NAME sw956e_model_test COMMAND $<TARGET_FILE:sw956e_model_test>)
+
+    add_executable(implement_fusion_test test/implement_fusion_test.cc)
+    target_link_libraries(implement_fusion_test ${PROJECT_NAME}.libs ${third_party_libs})
+    add_test(NAME implement_fusion_test COMMAND $<TARGET_FILE:implement_fusion_test>)
+
+    add_executable(implement_echo_filter_test test/implement_echo_filter_test.cc)
+    target_link_libraries(implement_echo_filter_test ${PROJECT_NAME}.libs ${third_party_libs})
+    add_test(NAME implement_echo_filter_test COMMAND $<TARGET_FILE:implement_echo_filter_test>)
+
     add_executable(tracking_gravity_policy_test test/tracking_gravity_policy_test.cc)
     add_test(NAME tracking_gravity_policy_test COMMAND $<TARGET_FILE:tracking_gravity_policy_test>)
     add_test(NAME diagnostic_history_layout_test COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/scripts/test_diagnostic_history_layout.py)

@@ -128,6 +128,8 @@ int main(int argc, char** argv) {
     if (threading::DualCoreTracking()) {
         LOG(INFO) << "event=LOC_DUAL_CORE 双核定位已启用 cpuset=10-11 sensor=10 match=11 "
                      "executor=11 output=11 lio_threads=1 ndt_threads=" << threading::DualCoreNdtThreads()
+                  << " lio_match_threads=" << threading::DualCoreLioMatchThreads()
+                  << " lio_match_worker=" << (threading::DualCoreLioMatchThreads() == 2 ? "11" : "off")
                   << " ndt_worker=" << (threading::DualCoreNdtThreads() == 2 ? "10" : "off")
                   << " relocalization=0-9";
     }

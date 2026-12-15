@@ -20,6 +20,7 @@
 #include "common/nav_state.h"
 #include "common/timed_pose.h"
 #include "core/localization/global_relocalizer.h"
+#include "core/localization/lidar_loc/implement_echo_filter.h"
 #include "core/localization/localization_result.h"
 #include "core/localization/point_to_plane_registration.h"
 #include "core/maps/tiled_map.h"
@@ -30,6 +31,8 @@
 #include "utils/tracking_gravity_policy.h"
 
 #include "pclomp/ndt_omp_impl.hpp"
+
+namespace lightning { class LaserMapping; }
 
 namespace lightning::ui {
 class PangolinWindow;
@@ -70,6 +73,7 @@ class LidarLoc {
         bool force_2d_ = true;                         ///< 仅限制跟踪阶段 0.1 平滑后的位姿为二维；不约束首次定位或全局重定位。
         float min_init_confidence_ = 0.1;              ///< 初始化时要求的最小分值
         float min_tracking_confidence_ = 0.1;  ///< 正常跟踪接受匹配结果的最低置信度。
+        bool reacquire_after_lio_reset_ = false;  ///< 积分断开后重新确认地图位姿。
         int relocalization_lost_frame_threshold_ = 5;  ///< 全局重定位后端就绪时，触发失锁重定位的连续匹配失败帧数。
         bool init_with_fp_ = true;                     ///< 是否使用功能点进行初始化
         bool enable_parking_static_ = false;           ///< 停车保持分支是否额外设置结果 valid_ 和 is_parking_；不控制是否跳过匹配。
@@ -208,8 +212,14 @@ class LidarLoc {
      * 2. <b>准备帧统计并运行匹配</b>：重置帧统计、保存输入点云，交给 Align() 处理初始化、静止或跟踪分支。
      * 3. <b>记录耗时并结束处理</b>：启用统计时记录匹配结果及各步骤耗时；函数随后返回 true，不以此替代定位有效标志。
      */
-    bool ProcessCloud(CloudPtr cloud_input, std::size_t degraded_ndt_limit = 0, double scan_interval = 0.0);
+    bool ProcessCloud(CloudPtr cloud_input, const ImplementEchoFrame& echo_frame = {},
+                      std::size_t degraded_ndt_limit = 0);
+    /// 仅由匹配线程在 ProcessCloud 返回后读取。未进行常规跟踪时为 0。
     double TrackingMatchSeconds() const { return frame_profiling_.tracking_match_sec; }
+    /// 在生产线程绑定同一帧的 LO、外参与健康代次，匹配线程只读该快照。
+    ImplementEchoFrame CaptureImplementFrame(const LaserMapping& lio, const NavState& state);
+    bool ImplementAnglesEnabled() const { return implement_filter_.UsesSw956e(); }
+    ImplementInputBuffer& ImplementInputsBuffer() { return implement_inputs_; }
 
     /**
      * @brief 校验并缓存 DR 状态；帧处理时再按时间关联。
@@ -277,7 +287,7 @@ class LidarLoc {
      * @see @ref loc_read_acceptance "局部配准通过后还要验证什么"
      */
     bool Localize(SE3& pose, double& confidence, CloudPtr input, CloudPtr output, bool use_rough_res = false,
-                  std::size_t degraded_ndt_limit = 0);
+                  const CloudPtr& tracking_source = nullptr, std::size_t degraded_ndt_limit = 0);
 
     /// 设置可选显示窗口。
     void SetUI(std::shared_ptr<ui::PangolinWindow> ui) { ui_ = ui; }
@@ -325,7 +335,7 @@ class LidarLoc {
      * @param input 已通过 ProcessCloud() 基础检查的定位点云。
      * @see @ref loc_read_prior "地图匹配初值", @ref loc_read_recovery "拒绝匹配后的状态"
      */
-    void Align(const CloudPtr& input, std::size_t degraded_ndt_limit, double scan_interval);
+    void Align(const CloudPtr& input, const ImplementEchoFrame& echo_frame, std::size_t degraded_ndt_limit);
 
     /**
      * @brief 按帧时间插值或受限外推 LO 位姿，并用匹配量测更新速度。
@@ -478,6 +488,7 @@ class LidarLoc {
     struct FrameProfiling {
         profiling::TimingSample assign_pose;  ///< 本帧分派 LIO/DR 位姿的耗时。
         profiling::TimingSample map_load;  ///< 本帧加载活动地图的耗时。
+        profiling::TimingSample implement_filter;  ///< 机构姿态解算与四帧筛选的耗时。
         profiling::TimingSample ndt_align;  ///< 本帧 NDT 匹配的耗时。
         profiling::TimingSample icp_adjust;  ///< 本帧 ICP 调整的耗时。
         profiling::TimingSample state_update;  ///< 本帧更新定位状态的耗时。
@@ -506,6 +517,9 @@ class LidarLoc {
     using ICPType = pcl::IterativeClosestPoint<PointType, PointType>;
     ICPType::Ptr pcl_icp_ = nullptr;  ///< 可选的匹配结果 ICP 调整器。
 
+    ImplementInputBuffer implement_inputs_;
+    ImplementEchoFilter implement_filter_;
+    std::uint64_t implement_observations_ = 0;
     CloudPtr current_scan_ = nullptr;                   ///< 当前输入扫描的共享指针，未复制点云。
     std::shared_ptr<ui::PangolinWindow> ui_ = nullptr;  ///< 可选的定位点云与匹配状态显示窗口。
     SE3 last_loc_pose_;  ///< 遗留成员，当前实现未读写。
@@ -516,6 +530,9 @@ class LidarLoc {
     bool loc_inited_ = false;        ///< 定位是否初始化成功
     bool evidence_ever_localized_ = false;  ///< 区分首次启动与运行中的全局重定位取证。
 
+    // 地图匹配线程独占。匹配慢、排队丢帧或单次不健康不改变此计数。
+    std::uint64_t seen_integration_reset_ = 0;
+    bool ConsumeIntegrationReset(const ImplementEchoFrame& frame);
     double current_timestamp_ = 0;  ///< 当前扫描的传感器时间（s）。
     std::int64_t current_match_started_steady_ns_ = 0;  ///< 本次 ProcessCloud 开始的 steady_clock 时间（ns），接受匹配后才对外提交。
     double last_timestamp_ = 0;     ///< 上次更新状态的传感器时间（s）。
@@ -608,9 +625,10 @@ class LidarLoc {
     } pending_relocalization_;  ///< 当前等待跨帧确认的重定位候选。
     struct CachedRelocalizationHypothesis {
         SE3 T_map_odom;
-        double timestamp = 0.0;
+        double timestamp = 0.0;  ///< 最近一次新检索的传感器时间，纯里程计推进不得续期。
         std::uint64_t health_generation = 0;
     };
+    // 每个不同空间解独立推进。与能累计接受票的唯一候选分开管理。
     std::vector<CachedRelocalizationHypothesis> relocalization_hypotheses_;
     std::atomic<std::uint64_t> lio_health_generation_{0};  ///< 任一次真实不健康更新都使旧支持失效。
     std::atomic<bool> lio_confirmation_healthy_{true};

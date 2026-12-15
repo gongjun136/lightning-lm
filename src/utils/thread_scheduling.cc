@@ -28,6 +28,8 @@ std::array<std::vector<int>, 4> online_masks;
 bool online_policy_enabled = false;
 bool dual_core_tracking = false;
 int dual_core_ndt_threads = 1;
+int dual_core_lio_match_threads = 1;
+thread_local bool lio_search_serial = false;
 constexpr int kMatchNice = 5;
 
 std::string_view Trim(std::string_view text) {
@@ -194,6 +196,7 @@ bool ConfigureCurrentThread(const std::string& name, int nice_floor,
 
 bool DualCoreTracking() { return dual_core_tracking; }
 int DualCoreNdtThreads() { return dual_core_ndt_threads; }
+int DualCoreLioMatchThreads() { return lio_search_serial ? 1 : dual_core_lio_match_threads; }
 
 bool CheckEffectiveCpuset(const std::string& expected, std::string* error) {
     std::ifstream groups("/proc/self/cgroup");
@@ -305,6 +308,12 @@ bool InitializeOnlineThreadPolicy(std::string* error) {
             SetError(error, "双核模式要求 LIO 为 1 线程，NDT 为 1 或 2 线程");
             return false;
         }
+        const char* match = std::getenv("LIGHTNING_LM_LIO_MATCH_THREADS");
+        if (match && std::string_view(match) != "1" && std::string_view(match) != "2") {
+            SetError(error, "双核模式要求 LIO 近邻搜索使用 1 或 2 线程");
+            return false;
+        }
+        dual_core_lio_match_threads = match ? match[0] - '0' : 1;
         dual_core_ndt_threads = ndt[0] - '0';
     }
     if (!ConfigureCurrentThread("loc_init", 0, candidate[0], error)) return false;
@@ -339,7 +348,41 @@ void ApplyOnlineParallelWorkerPolicy() {
     thread_local bool configured = false;
     if (!configured) {
         ApplyOnlineThreadRole(OnlineThreadRole::kBackground, "loc_lio_worker");
+        if (dual_core_tracking) {
+            std::string error;
+            if (!ConfigureCurrentThread("loc_lio_worker", kMatchNice, {11}, &error))
+                throw std::runtime_error("LIO 近邻搜索辅助线程配置失败 " + error);
+        }
         configured = true;
+    }
+}
+
+void ConfigureSensorThread() {
+    ApplyOnlineThreadRole(OnlineThreadRole::kSensor, "loc_sensor");
+    if (!dual_core_tracking || dual_core_lio_match_threads == 1) return;
+    // 辅助线程不可用时，维持原来的 CPU 10 串行搜索，不能在传感器线程内抛出启动异常。
+    errno = 0;
+    const int inherited_nice = getpriority(PRIO_PROCESS, 0);
+    if (errno || inherited_nice >= kMatchNice || omp_get_thread_limit() < 2) {
+        lio_search_serial = true;
+        std::cerr << "event=LOC_LIO_SERIAL_FALLBACK 无法保证辅助线程优先级或线程数，使用单线程搜索\n";
+        return;
+    }
+    omp_set_dynamic(0);
+    bool ok = true;
+    #pragma omp parallel num_threads(2) reduction(&&:ok)
+    {
+        try {
+            ApplyOnlineParallelWorkerPolicy();
+            ok = omp_get_num_threads() == 2;
+        } catch (const std::exception& ex) {
+            std::cerr << "event=LOC_SCHEDULING_FAILED LIO 辅助线程初始化失败 detail=" << ex.what() << '\n';
+            ok = false;
+        }
+    }
+    if (!ok) {
+        lio_search_serial = true;
+        std::cerr << "event=LOC_LIO_SERIAL_FALLBACK 辅助线程初始化失败，使用单线程搜索\n";
     }
 }
 

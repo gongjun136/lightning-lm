@@ -2,7 +2,7 @@ repositories:
   common_msgs:
     type: git
     url: git@github.com:gongjun136/common_msgs.git
-    version: a6e3045097e5433f35370694d858609ef6a17a11
+    version: c0951bcf1c14d16afc2de499983cc1a6d9224c24
   cgi430_driver:
     type: git
     url: git@github.com:gongjun136/cgi430_driver.git

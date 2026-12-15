@@ -7,6 +7,17 @@
 
 namespace lightning::loc {
 struct LidarLocRegressionAccess {
+    static bool ConsumeReset(LidarLoc& loc, std::uint64_t generation, bool enabled = true,
+                             bool tracking = true, bool ready = true) {
+        loc.options_.reacquire_after_lio_reset_ = enabled;
+        loc.loc_inited_ = tracking;
+        loc.remote_ready_ = ready;
+        ImplementEchoFrame frame;
+        frame.integration_reset_generation = generation;
+        frame.health_generation = generation + 11;
+        frame.scan_interval = 3.4;
+        return loc.ConsumeIntegrationReset(frame);
+    }
     static auto Matcher(LidarLoc& loc) { return loc.pcl_ndt_; }
     static void SetTrackingBudget(LidarLoc& loc, bool initialized, int failures) {
         loc.loc_inited_ = initialized;
@@ -61,6 +72,20 @@ int main() {
     using namespace lightning::loc;
     using Access = LidarLocRegressionAccess;
     LidarLoc loc;
+    {
+        LidarLoc probe;
+        Require(!Access::ConsumeReset(probe, 0), "slow matching is not a front-end reset");
+        Require(!Access::ConsumeReset(probe, 1, false), "disabled reset policy");
+        Require(!Access::ConsumeReset(probe, 2, true, false), "do not restart an ongoing initialization");
+        Require(!Access::ConsumeReset(probe, 2), "already consumed during initialization");
+        Require(!Access::ConsumeReset(probe, 3, true, true, false), "no recovery backend");
+        Require(Access::ConsumeReset(probe, 5), "recover even if intervening frames were dropped");
+        Require(!Access::ConsumeReset(probe, 5), "one request per integration reset");
+        Require(!Access::ConsumeReset(probe, 4), "older frames must not rearm detection");
+        Require(Access::ConsumeReset(probe, 6), "next real discontinuity triggers recovery");
+        probe.RequestGlobalRelocalization();
+        Require(!probe.LocInited(), "stale map prior must not remain in tracking");
+    }
     Require(Access::RefreshMap(loc), "refresh tracking map matcher");
     auto ndt = Access::Matcher(loc);
     Require(ndt->getMaximumIterations() == 20, "map refresh retains the 20-iteration tracking budget");
@@ -158,7 +183,7 @@ int main() {
     const auto check_input = [&](bool initialized, int failures, std::size_t degraded, std::size_t expected) {
         Access::SetTrackingBudget(loc, initialized, failures);
         candidate = SE3();
-        loc.Localize(candidate, confidence, map, aligned, false, degraded);
+        loc.Localize(candidate, confidence, map, aligned, false, nullptr, degraded);
         Require(ndt->getInputSource()->size() == expected && map->size() == full_size,
                 "NDT 限点未生效或原始点云被修改");
     };

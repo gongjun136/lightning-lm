@@ -10,7 +10,6 @@
 #include <stdexcept>
 
 #include "common/debug_event.h"
-#include "common/options.h"
 #include "core/localization/lidar_loc/lidar_loc.h"
 #include "core/localization/localization.h"
 
@@ -211,7 +210,7 @@ bool Localization::Init(const std::string& yaml_path, const std::string& global_
     high_frequency_output_proc_.SetMaxSize(1);
     high_frequency_output_proc_.SetLatestInterval(options_.output_min_interval_);
     sensor_proc_.SetThreadInit([] {
-        threading::ApplyOnlineThreadRole(threading::OnlineThreadRole::kSensor, "loc_sensor");
+        threading::ConfigureSensorThread();
     });
     high_frequency_output_proc_.SetThreadInit([] {
         threading::ApplyOnlineThreadRole(threading::OnlineThreadRole::kOutput, "loc_output");
@@ -620,6 +619,7 @@ void Localization::DrainLioOutputs() {
         auto scan = lio_->GetProjCloud();
         LidarLocInput lidar_loc_input;
         lidar_loc_input.localization_cloud = scan;
+        lidar_loc_input.echo_frame = lidar_loc_->CaptureImplementFrame(*lio_, localization_lo_state);
         lidar_loc_input.publication_cloud = lio_->GetPublicationCloud();
         lidar_loc_input.frame_stats = lio_->GetCurrentFrameStats();
         {
@@ -637,7 +637,6 @@ void Localization::DrainLioOutputs() {
         }
         lidar_loc_input.publication_eligible = lio_->CanPublishCurrentCloud();
         const auto& selection = lio_->GetCurrentLidarSelection();
-        lidar_loc_input.scan_interval = lo::lidar_time_interval;
         lidar_loc_input.degraded_ndt_limit = selection.ndt_max_points;
         const auto& multi_config = lio_->GetMultiLidarConfig();
         const auto wheel_stats = lio_->GetWheelSpeedDrStats();
@@ -1196,6 +1195,23 @@ bool Localization::UpdateImuStaticState(const IMUPtr& imu) {
     return imu_static_hold_active_;
 }
 
+bool Localization::ImplementAnglesEnabled() const {
+    std::shared_lock<std::shared_mutex> lock(lifecycle_mutex_);
+    return lidar_loc_ && lidar_loc_->ImplementAnglesEnabled();
+}
+
+void Localization::ProcessImplementAngles(double stamp_sec, double daa1_deg, double ade_deg) {
+    std::shared_lock<std::shared_mutex> lock(lifecycle_mutex_);
+    if (lidar_loc_ && lidar_loc_->ImplementAnglesEnabled())
+        lidar_loc_->ImplementInputsBuffer().ObserveAngles(stamp_sec, daa1_deg, ade_deg);
+}
+
+void Localization::ProcessImplementSteering(double stamp_sec, double steering_mv) {
+    std::shared_lock<std::shared_mutex> lock(lifecycle_mutex_);
+    if (lidar_loc_ && lidar_loc_->ImplementAnglesEnabled())
+        lidar_loc_->ImplementInputsBuffer().ObserveSteering(stamp_sec, steering_mv);
+}
+
 void Localization::ProcessWheelSpeed(double timestamp, double longitudinal_speed_mps,
                                      double motor_torque_nm) {
     if (!std::isfinite(timestamp) || timestamp <= 0.0 || !std::isfinite(longitudinal_speed_mps) ||
@@ -1240,7 +1256,7 @@ void Localization::LidarLocProcCloud(const LidarLocInput& input) {
     const CloudPtr& scan_undist = input.localization_cloud;
 
     profiling::Stopwatch process_cloud_profile_timer(profiling_enabled);
-    lidar_loc_->ProcessCloud(scan_undist, input.degraded_ndt_limit, input.scan_interval);
+    lidar_loc_->ProcessCloud(scan_undist, input.echo_frame, input.degraded_ndt_limit);
     lio_->RecordTrackingMatchTime(lidar_loc_->TrackingMatchSeconds());
     const profiling::TimingSample process_cloud_timing = process_cloud_profile_timer.Stop();
 

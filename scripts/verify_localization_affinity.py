@@ -24,7 +24,7 @@ def effective_cpuset(proc, cgroup_root):
 
 
 def verify(pid, require_isolation=False, dual_core=False, worker=False, *, ndt_threads=None, sensor_executor=False,
-           proc_root=Path("/proc"), cgroup_root=Path("/sys/fs/cgroup"),
+           lio_match_threads=None, proc_root=Path("/proc"), cgroup_root=Path("/sys/fs/cgroup"),
            isolation_file=Path("/sys/devices/system/cpu/isolated")):
     expected = {"loc_sensor": {10}, "loc_output": {11}, "loc_executor": {11}}
     background = set(range(10))
@@ -42,6 +42,8 @@ def verify(pid, require_isolation=False, dual_core=False, worker=False, *, ndt_t
             expected.update(loc_rx={10})
         if ndt_threads == 2:
             expected.update(loc_ndt_worker={10})
+        if lio_match_threads == 2:
+            expected.update(loc_lio_worker={11})
     if dual_core or worker:
         try:
             actual = effective_cpuset(proc, cgroup_root)
@@ -63,6 +65,10 @@ def verify(pid, require_isolation=False, dual_core=False, worker=False, *, ndt_t
             if ndt_threads == 1:
                 errors.append("单线程模式发现额外 NDT 辅助线程")
             expected[name] = {10}
+        if dual_core and name == "loc_lio_worker":
+            if lio_match_threads == 1:
+                errors.append("单线程模式发现额外 LIO 匹配辅助线程")
+            expected[name] = {11}
         allowed = cpus(status["Cpus_allowed_list"])
         desired = expected.get(name, background)
         valid = allowed == desired if name in expected else bool(allowed) and allowed <= background
@@ -73,7 +79,7 @@ def verify(pid, require_isolation=False, dual_core=False, worker=False, *, ndt_t
                 priority[name] = nice
                 if name == "loc_tum_writer" and nice < 10:
                     errors.append(f"TID {task.name} {name} nice 小于 10")
-                if name in ("loc_match", "loc_ndt_worker") and nice < 5:
+                if name in ("loc_match", "loc_ndt_worker", "loc_lio_worker") and nice < 5:
                     errors.append(f"TID {task.name} {name} nice 小于 5")
             except (OSError, ValueError, IndexError):
                 errors.append(f"TID {task.name} 无法核验匹配线程 nice")
@@ -86,8 +92,9 @@ def verify(pid, require_isolation=False, dual_core=False, worker=False, *, ndt_t
         threads.append(dict(tid=int(task.name), name=name, cpus=sorted(allowed), valid=valid))
     for name in expected.keys() - found:
         errors.append(f"missing critical role: {name}")
-    for matcher, critical in (("loc_ndt_worker", "loc_rx"), ("loc_ndt_worker", "loc_sensor"), ("loc_match", "loc_output"),
-                              ("loc_match", "loc_executor")):
+    for matcher, critical in (("loc_ndt_worker", "loc_rx"), ("loc_ndt_worker", "loc_sensor"),
+                              ("loc_match", "loc_output"), ("loc_match", "loc_executor"),
+                              ("loc_lio_worker", "loc_output"), ("loc_lio_worker", "loc_executor")):
         if matcher in priority and critical in priority and priority[matcher] <= priority[critical]:
             errors.append(f"{matcher} 的 nice 应高于 {critical}，使匹配调度优先级更低")
     isolated = cpus(isolation_file.read_text())
@@ -103,6 +110,7 @@ if __name__ == "__main__":
     parser.add_argument("pid", type=int)
     parser.add_argument("--require-isolation", action="store_true")
     parser.add_argument("--ndt-threads", type=int, choices=[1, 2], help="检查实际 NDT 线程数")
+    parser.add_argument("--lio-match-threads", type=int, choices=[1, 2], help="检查实际 LIO 匹配线程数")
     parser.add_argument("--sensor-executor", action="store_true", help="要求双核多雷达接收线程独立运行在 CPU 10")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dual-core", action="store_true", help="检查双核跟踪进程及所有线程")
@@ -110,9 +118,12 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.ndt_threads is not None and not args.dual_core:
         parser.error("--ndt-threads 需同时指定 --dual-core")
+    if args.lio_match_threads is not None and not args.dual_core:
+        parser.error("--lio-match-threads 需同时指定 --dual-core")
     if args.sensor_executor and not args.dual_core:
         parser.error("--sensor-executor 需同时指定 --dual-core")
     result = verify(args.pid, args.require_isolation, args.dual_core, args.worker,
-                    ndt_threads=args.ndt_threads, sensor_executor=args.sensor_executor)
+                    ndt_threads=args.ndt_threads, sensor_executor=args.sensor_executor,
+                    lio_match_threads=args.lio_match_threads)
     print(json.dumps(result, indent=2))
     raise SystemExit(0 if result["passed"] else 1)

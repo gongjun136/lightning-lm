@@ -669,8 +669,20 @@ def log_rows(path, budget, warnings, reference=None, context=None,
                             and schedule.get('safety_rearm') == 'after_publish'):
                         config['_output_schedule'] = dict(pose_min_ms=int(values[0]), safety_min_ms=int(values[1]),
                                                          safety_rearm='after_publish')
+                if 'event=LOC_IMPLEMENT_CONFIG ' in line and has_event(line, 'LOC_IMPLEMENT_CONFIG'):
+                    echo = config.setdefault('_implement_echo', {})
+                    echo['mode'] = fields(line).get('mode')
+                    echo['vehicle_model'] = fields(line).get('vehicle_model', 'none')
                 if 'event=LOC_DUAL_CORE ' in line:
-                    config['_tracking_affinity'] = dict(re.findall(r'([A-Za-z_]\w*)=([^\s,]+)', line))
+                    affinity = dict(re.findall(r'([A-Za-z_]\w*)=([^\s,]+)', line))
+                    # 仅核对启动声明。实际线程和优先级由 verify_localization_affinity 读回。
+                    if 'lio_match_threads' in affinity:
+                        expected = {'1': 'off', '2': '11'}.get(affinity['lio_match_threads'])
+                        if not expected or affinity.get('lio_match_worker') != expected:
+                            affinity['lio_match_error'] = 'LIO 近邻搜索线程数与辅助核声明不一致'
+                    config['_tracking_affinity'] = affinity
+                if 'event=LOC_LIO_SERIAL_FALLBACK ' in line:
+                    config.setdefault('_tracking_affinity', {})['lio_serial_fallback_seen'] = True
                 if 'event=LOC_MAP_CONSISTENCY_CONFIG ' in line:
                     config['_map_overlap_policy'] = dict(re.findall(r'([A-Za-z_]\w*)=([^\s,]+)', line))
                 if 'event=LOC_TUM_RECORDING ' in line and has_event(line, 'LOC_TUM_RECORDING'):
@@ -693,6 +705,20 @@ def log_rows(path, budget, warnings, reference=None, context=None,
             while f.tell() < size:
                 offset = f.tell()
                 line = f.readline(min(128 * 1024, size - offset)).decode(errors='replace')
+                if 'event=LOC_IMPLEMENT_FILTER ' in line and has_event(line, 'LOC_IMPLEMENT_FILTER'):
+                    # 日志按帧抽样，仅报告实际观察到的记录，不外推全程剔除率。
+                    echo = config.setdefault('_implement_echo', {})
+                    observed = fields(line)
+                    echo['samples'] = echo.get('samples', 0) + 1
+                    if 'mechanism' in observed:
+                        states = echo.setdefault('mechanism_samples', {})
+                        state = str(observed['mechanism'])
+                        states[state] = states.get(state, 0) + 1
+                    echo['last'] = {k: observed[k] for k in ('reason', 'candidates', 'supported', 'removed',
+                                    'mechanism', 'model_hits', 'predicted_support', 'added_support',
+                                    'angle_age_s', 'steering_age_s',
+                                    'background_matches', 'background_tests', 'background_gain_m',
+                                    'ndt_points', 'accepted') if k in observed}
                 modern = 'SAFETY_DIAGNOSTIC' in line
                 if 'event=LOC_TRAJECTORY_SAVED ' in line or 'event=LOC_TUM_' in line:
                     record_trajectory_event(config, line, f'{path}:byte={offset}')
@@ -1756,7 +1782,8 @@ def relocalization_acceptance_report(context):
                             values={k: number(values.get(k)) for k in
                                     ('candidate', 'confirmations', 'distinct_passed', 'selected', 'truncated',
                                      'fresh_candidates', 'precheck_overlap', 'overlap', 'age_sec', 'confirmation_age_sec',
-                                     'attempt_ms', 'refinement_ms', 'budget_deferred')}))
+                                     'attempt_ms', 'refinement_ms', 'budget_deferred',
+                                     'retained_hypotheses', 'pending_confirmations')}))
     return dict(records=records[-20:], latest=records[-1] if records else None,
                 retained_counts=dict(Counter(r['reason'] or r['event'] for r in records)),
                 limitation='只统计保留日志。新检索支持不等于外部真值；推进假设不是新检索。暂缓接受不等于跟踪故障。')
@@ -2034,6 +2061,7 @@ def analyze(path, process, selection, warnings, log_mb=32, bag_mb=128):
                 lio_point_budget_policy=dict(logged_limits.get('_lio_point_budget_policy', {})),
                 ndt_point_budget_policy=dict(logged_limits.get('_ndt_point_budget_policy', {})),
                 overlap_observations=overlap_observation_report(logged_limits.get('_map_overlap_policy', {}), context, run, process),
+                implement_echo=logged_limits.get('_implement_echo', {}),
                 tracking_affinity=logged_limits.get('_tracking_affinity', {}),
                 compute_profile=compute_profile, input_timing=input_timing, motion_evidence=motion_evidence(latest),
                 trajectory_recording=dict(logged_limits.get('_trajectory', {}),
@@ -2072,6 +2100,8 @@ def render(report, color=False, all_events=False):
         p = report['process']
         lines.append(f'定位: PID {p["pid"]}, 线程名 {p["comm"]}, exe={p["exe"]}')
     lines.append(f'检查器调度: {report.get("scheduling", {})}')
+    if report.get('implement_echo'):
+        lines.append('作业装置回波过滤（抽样） ' + str(report['implement_echo']))
     if report.get('tracking_affinity'):
         lines.append('定位双核配置记录 ' + str(report['tracking_affinity']))
     profile = report.get('compute_profile', {})

@@ -203,6 +203,9 @@ int main(int argc, char** argv) {
             loc::LidarLoc x;auto* b=prepare(x);b->offsets={0,20};
             Require(!A::Attempt(x,scan,300) && A::Count(x)==0 && A::Reason(x)=="ambiguous",
                     "两个不同空间解都成功时不能取第一个");
+        }
+        {
+            loc::LidarLoc x;auto* b=prepare(x);
             b->offsets={0,.05,.1};
             Require(!A::Attempt(x,scan,300.1) && A::Count(x)==1,"同一落点的重复候选不是歧义");
             Require(A::Attempt(x,scan,300.2),"重复候选不阻止正常恢复");
@@ -250,6 +253,77 @@ int main(int argc, char** argv) {
             loc::LidarLoc x;prepare(x);Require(!A::Attempt(x,scan,500),"准备全失败测试");
             CloudPtr absent(new PointCloudType(*scan));for(auto& p:*absent)p.z+=1000;
             Require(!A::Attempt(x,absent,500.1) && A::Count(x)==0,"选中候选全失败清除窗口");
+        }
+        {
+            // A 在 x=20，B 在 x=0。单簇扫描在两处都成立。增加 x=-20 的同形点簇后，
+            // A 将两簇投到地图的 x=20 和 x=0，B 有半数点落在图外。保留全部历史参与预检。
+            CloudPtr only_a(new PointCloudType(*scan));
+            for (auto p : *scan) {
+                p.x -= 20.f;
+                only_a->push_back(p);
+            }
+            const auto enter_ambiguity = [&](loc::LidarLoc& x, double t) {
+                auto* b = prepare(x);
+                b->offsets = {20.};
+                Require(!A::Attempt(x, scan, t) && A::Count(x) == 1 && A::Created(x) == t,
+                        "A 单独通过时仅有一次支持");
+                b->offsets = {20., 0.};
+                Require(!A::Attempt(x, scan, t + .1) && A::Reason(x) == "ambiguous" && A::Count(x) == 0,
+                        "A 和 B 同时通过精配必须中断 A 的连续确认");
+                b->offsets = {20.};
+                return b;
+            };
+            const auto confirm_anew = [&](loc::LidarLoc& x, const CloudPtr& cloud, double first, double second) {
+                Require(!A::Attempt(x, cloud, first) && A::Count(x) == 1 && A::Created(x) == first &&
+                        A::Reason(x) == "awaiting_consistent_window",
+                        "歧义解除后首次无竞争的新检索必须重新计数");
+                Require(A::Attempt(x, cloud, second) && A::Reason(x) == "accepted",
+                        "连续两次无竞争的新检索应完成确认");
+            };
+            {
+                loc::LidarLoc x;
+                auto* b = enter_ambiguity(x, 600.);
+                Require(!A::Attempt(x, scan, 600.2) && A::Reason(x) == "ambiguous" && A::Count(x) == 0,
+                        "检索只返回 A 时，历史 B 仍通过精配就必须继续否决");
+                confirm_anew(x, only_a, 600.3, 600.4);
+                Require(b->calls == 5, "每个不同时间戳都应触发新检索");
+            }
+            {
+                loc::LidarLoc x;
+                auto* b = enter_ambiguity(x, 650.);
+                confirm_anew(x, only_a, 650.2, 650.3);
+                Require(b->calls == 4, "歧义后的紧邻帧不能直接沿用歧义前的支持");
+            }
+            {
+                loc::LidarLoc x;
+                enter_ambiguity(x, 700.);
+                x.ObserveLioHealth(false);
+                A::Health(x, 700.15, true);
+                // 仍是两处均可匹配的扫描，借此检查健康代变更后旧 B 是否真的失效。
+                confirm_anew(x, scan, 700.2, 700.3);
+            }
+            {
+                loc::LidarLoc x;
+                enter_ambiguity(x, 800.);
+                Require(!A::Attempt(x, scan, 807.9) && A::Reason(x) == "ambiguous" && A::Count(x) == 0,
+                        "八秒有效期内仍需检查仅由历史推进的 B");
+                // B 最后一次被新检索命中在 800.1，807.9 的历史推进不能让它无限续期。
+                confirm_anew(x, scan, 808.2, 808.3);
+            }
+        }
+        {
+            loc::LidarLoc x;
+            auto* b = prepare(x);
+            A::Limit(x, 3);
+            b->offsets = {0., 20., 40.};
+            Require(!A::Attempt(x, scan, 900.) && A::Reason(x) == "ambiguous", "三簇竞争");
+            b->offsets = {60.};
+            Require(!A::Attempt(x, scan, 900.1) && A::Count(x) == 0, "第四个候选不能挤掉旧解");
+            CloudPtr pair(new PointCloudType(*scan));
+            for (auto p : *scan) { p.x -= 40.f; pair->push_back(p); }
+            Require(!A::Attempt(x, pair, 900.2) && A::Reason(x) == "ambiguous" && A::Count(x) == 0,
+                    "地图只支持 40 和 60 时，未重新检索到的 40 仍应参加复核");
+            Require(!A::Attempt(x, pair, 900.3) && A::Count(x) == 0, "不得在竞争未决时发布");
         }
         std::filesystem::remove_all(folder);
         std::cout<<"重定位新检索、歧义、有效期与健康生命周期回归通过\n";
