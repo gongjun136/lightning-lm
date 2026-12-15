@@ -10,6 +10,8 @@ ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / 'scripts/diagnose_contract.json'
 SOURCES = (
     'src/app/run_loc_online.cc',
+    'src/utils/compute_budget.cc',
+    'src/utils/compute_budget.h',
     'src/utils/thread_scheduling.cc',
     'src/utils/thread_scheduling.h',
     'src/core/localization/lidar_loc/pclomp/ndt_omp_impl.hpp',
@@ -64,6 +66,8 @@ SOURCES = (
     'src/core/system/loc_system.h',
     'src/core/system/published_tum_writer.h',
     'src/core/system/async_message_process.h',
+    'config/sany/localization.yaml#compute_budget',
+    'config/sany/localization.yaml#multi_lidar',
     'config/sany/localization.yaml#diagnostics',
     'config/sany/localization.yaml#relocalization',
     'config/sany/localization.yaml#lidar_loc',
@@ -83,7 +87,7 @@ def snapshot(root=ROOT):
         elif section == 'DtcInitialization':
             start = text.index('    const YAML::Node dtc = root["diagnostics"];')
             text = text[start:text.index('    const auto dtc_qos = ', start)]
-        elif section in ('diagnostics', 'relocalization', 'lidar_loc'):
+        elif section in ('diagnostics', 'relocalization', 'lidar_loc', 'compute_budget', 'multi_lidar'):
             lines = text.splitlines(keepends=True)
             start = next(i for i, line in enumerate(lines) if line.startswith(section + ':'))
             end = next((i for i in range(start + 1, len(lines))

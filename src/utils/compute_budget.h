@@ -6,6 +6,7 @@
  * @see lightning::compute::ComputeBudget, lightning::compute::LoadComputeBudget()
  */
 
+#include <cstddef>
 #include <string>
 
 namespace YAML {
@@ -34,6 +35,10 @@ struct ComputeBudget {
     int solid_worker_nice = 0;  ///< SOLiD 工作线程的 nice 下限 [0, 19]；0 表示不主动调整 nice。
     std::string solid_cpu_affinity;  ///< CPU 编号/闭区间列表，如 "1-3,5"；空值表示不施加额外亲和性限制。
     int ndt_max_points = 0;  ///< 跟踪阶段 NDT 输入点数上限，0 表示不限制，否则为 [100, 1000000]；不用于全局初始化。
+    int ndt_retry_max_points = 0;  ///< 跟踪被拒后附加的上限，0 表示沿用当前跟踪预算。
+
+    /// 仅用于局部跟踪，各有效上限取最小值；0 表示没有该项限制。
+    std::size_t TrackingNdtPointLimit(std::size_t degraded_limit, bool retry) const;
 };
 
 /**

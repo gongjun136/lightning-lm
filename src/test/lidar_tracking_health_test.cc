@@ -8,6 +8,12 @@
 namespace lightning::loc {
 struct LidarLocRegressionAccess {
     static auto Matcher(LidarLoc& loc) { return loc.pcl_ndt_; }
+    static void SetTrackingBudget(LidarLoc& loc, bool initialized, int failures) {
+        loc.loc_inited_ = initialized;
+        loc.match_fail_count_ = failures;
+        loc.compute_budget_.ndt_max_points = 1500;
+        loc.compute_budget_.ndt_retry_max_points = 1000;
+    }
     static bool RefreshMap(LidarLoc& loc) {
         loc.map_ = std::make_shared<TiledMap>();
         return loc.UpdateGlobalMap();
@@ -147,5 +153,20 @@ int main() {
             "raw 2 m correction is rejected before smoothing can turn it into 0.2 m");
     Require(Access::LastPose(loc).translation().norm() == 0.0,
             "rejected raw registration does not contaminate the next pose prior");
+    // 实际读取 NDT 输入，确认调档/重试只裁剪匹配副本，后续全局初始化不沿用跟踪上限。
+    const auto full_size = map->size();
+    const auto check_input = [&](bool initialized, int failures, std::size_t degraded, std::size_t expected) {
+        Access::SetTrackingBudget(loc, initialized, failures);
+        candidate = SE3();
+        loc.Localize(candidate, confidence, map, aligned, false, degraded);
+        Require(ndt->getInputSource()->size() == expected && map->size() == full_size,
+                "NDT 限点未生效或原始点云被修改");
+    };
+    check_input(true, 0, 0, 1500);
+    check_input(true, 1, 0, 1000);
+    check_input(true, 2, 800, 800);
+    check_input(true, 0, 1200, 1200);
+    check_input(true, 0, 0, 1500);
+    check_input(false, 3, 800, full_size);
     std::cout << "lidar tracking health regression tests passed\n";
 }

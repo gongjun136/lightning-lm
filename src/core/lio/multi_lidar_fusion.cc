@@ -15,6 +15,30 @@
 namespace lightning {
 namespace {
 
+bool ValidLidarPoint(const PointType& point) {
+    return std::isfinite(point.x) && std::isfinite(point.y) && std::isfinite(point.z) &&
+           std::isfinite(point.time);
+}
+
+// 从锚点向两侧扩展，保留的最晚和最早消息仍需满足原有的整帧时间跨度限制。
+std::size_t PruneOutsideSpan(std::map<int, double>& stamps, std::map<int, CloudPtr>& clouds,
+                             double anchor, double tolerance) {
+    const auto original_size = stamps.size();
+    double first = anchor, last = anchor;
+    for (auto it = stamps.begin(); it != stamps.end();) {
+        const double low = std::min(first, it->second), high = std::max(last, it->second);
+        if (high - low > tolerance) {
+            clouds.erase(it->first);
+            it = stamps.erase(it);
+        } else {
+            first = low;
+            last = high;
+            ++it;
+        }
+    }
+    return original_size - stamps.size();
+}
+
 /// 错误输出指针非空时记录说明。
 void SetError(std::string* error, const std::string& message) {
     if (error) {
@@ -110,6 +134,20 @@ bool ValidateConfig(const MultiLidarConfig& config, std::string* error) {
     }
     const auto& adaptive = config.adaptive_load;
     const int lidar_count = static_cast<int>(config.lidars.size());
+    if (!adaptive.ndt_degraded_point_budgets.empty()) {
+        if (adaptive.ndt_degraded_point_budgets.size() + 1 != adaptive.point_strides.size()) {
+            SetError(error, "ndt_degraded_point_budgets needs one cap per degradation step after step 0");
+            return false;
+        }
+        int previous = 1000000;
+        for (const int cap : adaptive.ndt_degraded_point_budgets) {
+            if (cap < 100 || cap > previous) {
+                SetError(error, "ndt_degraded_point_budgets must be non-increasing and within [100, 1000000]");
+                return false;
+            }
+            previous = cap;
+        }
+    }
     if (adaptive.enabled) {
         if (adaptive.tracking_min_lidars < 1 || adaptive.tracking_min_lidars > lidar_count ||
             adaptive.relocalization_min_lidars < adaptive.tracking_min_lidars ||
@@ -234,6 +272,9 @@ bool LoadMultiLidarConfig(const YAML::Node& root, MultiLidarConfig& config, std:
             if (adaptive["recover_consecutive_frames"]) load.recover_consecutive_frames = adaptive["recover_consecutive_frames"].as<int>();
             if (adaptive["point_strides"]) load.point_strides = adaptive["point_strides"].as<std::vector<int>>();
             if (adaptive["lio_point_budgets"]) load.lio_point_budgets = adaptive["lio_point_budgets"].as<std::vector<int>>();
+            if (adaptive["ndt_degraded_point_budgets"]) {
+                load.ndt_degraded_point_budgets = adaptive["ndt_degraded_point_budgets"].as<std::vector<int>>();
+            }
             if (adaptive["recovery_lio_point_budget"]) load.recovery_lio_point_budget = adaptive["recovery_lio_point_budget"].as<int>();
             if (adaptive["tracking_lidar_count"]) load.tracking_lidar_count = adaptive["tracking_lidar_count"].as<int>();
             if (adaptive["rotate_secondary_lidars"]) load.rotate_secondary_lidars = adaptive["rotate_secondary_lidars"].as<bool>();
@@ -402,12 +443,23 @@ CloudPtr DownsamplePreservingSource(const CloudPtr& cloud, double leaf_size) {
 void AdaptiveLidarLoadController::Reset(const MultiLidarConfig& config) {
     config_ = config;
     localization_good_ = false;
+    const auto& load = config_.adaptive_load;
+    pending_match_sec_.store(load.enabled && !load.ndt_degraded_point_budgets.empty() ? 0.0 : -1.0,
+                             std::memory_order_relaxed);
     degradation_step_ = 0;
     overload_frames_ = 0;
     recovery_frames_ = 0;
     tracking_healthy_ = false;
     predicted_processing_sec_ = 0.0;
     last_secondary_id_ = -1;
+}
+
+void AdaptiveLidarLoadController::RecordTrackingMatchTime(double seconds) {
+    if (!std::isfinite(seconds) || seconds <= 0.0) return;
+    double previous = pending_match_sec_.load(std::memory_order_relaxed);
+    while (previous >= 0.0 && seconds > previous) {
+        if (pending_match_sec_.compare_exchange_weak(previous, seconds, std::memory_order_relaxed)) return;
+    }
 }
 
 int AdaptiveLidarLoadController::MaximumDegradationStep() const {
@@ -459,6 +511,11 @@ void AdaptiveLidarLoadController::Observe(double processing_sec, double latency_
     tracking_healthy_ = tracking_healthy;
     if (std::isfinite(processing_sec) && processing_sec >= 0.0) {
         predicted_processing_sec_ = std::max(processing_sec, predicted_processing_sec_ * 0.95);
+    }
+    // LIO 与地图匹配流水并行。预测只使用前端耗时，反馈只影响本次降载与恢复判断。
+    if (!load.ndt_degraded_point_budgets.empty()) {
+        const double match_sec = pending_match_sec_.exchange(0.0, std::memory_order_relaxed);
+        processing_sec = std::max(processing_sec, match_sec);
     }
     if (!tracking_healthy && !load.lio_point_budgets.empty()) {
         degradation_step_ = 0;
@@ -519,7 +576,8 @@ AdaptiveLidarSelection AdaptiveLidarLoadController::Select(const MultiLidarFrame
     const auto& load = config_.adaptive_load;
     // [sensor-budget-health]
     const bool budget_mode = load.enabled && !load.lio_point_budgets.empty();
-    const bool healthy = localization_good_.load() && tracking_healthy_;
+    const bool localization_good = localization_good_.load();
+    const bool healthy = localization_good && tracking_healthy_;
     // [sensor-budget-health]
     if (load.enabled && load.predictive && healthy &&
         latency_sec + predicted_processing_sec_ >= load.target_latency_sec) {
@@ -530,6 +588,12 @@ AdaptiveLidarSelection AdaptiveLidarLoadController::Select(const MultiLidarFrame
     AdaptiveLidarSelection selection;
     selection.point_stride = PointStride();
     selection.degradation_step = degradation_step_;
+    // 把当前档位随本帧一起交给异步地图匹配，勿读取下帧已变化的控制器状态。
+    if (load.enabled && degradation_step_ > 0 && !load.ndt_degraded_point_budgets.empty()) {
+        const auto index = std::min(static_cast<std::size_t>(degradation_step_ - 1),
+                                    load.ndt_degraded_point_budgets.size() - 1);
+        selection.ndt_max_points = load.ndt_degraded_point_budgets[index];
+    }
     // [sensor-budget-cap]
     if (budget_mode) {
         // 空间采样代替按采集顺序抽点。质量下降时恢复全部来源，
@@ -546,8 +610,7 @@ AdaptiveLidarSelection AdaptiveLidarLoadController::Select(const MultiLidarFrame
     // 阶段 3：检查必需来源并排序候选雷达。
     const auto primary_it = std::find(stats.present_lidar_ids.begin(), stats.present_lidar_ids.end(),
                                       config_.primary_lidar_id);
-    const int minimum = localization_good_.load() ? config_.adaptive_load.tracking_min_lidars
-                                           : config_.adaptive_load.relocalization_min_lidars;
+    const int minimum = localization_good ? load.tracking_min_lidars : load.relocalization_min_lidars;
     if (primary_it == stats.present_lidar_ids.end() ||
         static_cast<int>(stats.present_lidar_ids.size()) < minimum) {
         return selection;
@@ -669,6 +732,25 @@ CloudPtr SampleSpatiallyBalanced(const CloudPtr& cloud, std::size_t max_points,
             }
         }
     }
+    // 按密度舍入时，点数很少的一路可能被分到零点。仅在确实漏掉某路时
+    // 从仍有余量的最大桶借一个名额，不放宽总上限，不改变通常的配额。
+    if (preserve_density) {
+        std::array<std::size_t, 256> per_source{};
+        for (const auto bin : active) per_source[bin / 32] += quotas[bin];
+        for (const auto bin : active) {
+            if (per_source[bin / 32] != 0) continue;
+            auto donor = kInvalid;
+            for (const auto other : active) {
+                if (per_source[other / 32] > 1 && quotas[other] > 0 &&
+                    (donor == kInvalid || quotas[other] > quotas[donor])) donor = other;
+            }
+            if (donor == kInvalid) break;
+            --quotas[donor];
+            --per_source[donor / 32];
+            ++quotas[bin];
+            ++per_source[bin / 32];
+        }
+    }
     // 阶段 4：按输入顺序选取原始点并设置元数据。
     CloudPtr selected(new PointCloudType);
     selected->reserve(target - remaining);
@@ -747,7 +829,12 @@ bool MultiLidarFrameAssembler::IsExpired(long long bucket) const {
  * @return 合格输入已缓存时返回 true，否则计入对应丢弃统计并返回 false。
  */
 bool MultiLidarFrameAssembler::AddCloud(int lidar_id, double timestamp, CloudPtr cloud) {
-    if (mode_ != Mode::kClouds || !cloud) { ++invalid_drop_count_; return false; }
+    // 正常帧首个有效点即停止检查。空源不占时间桶，同源有效重传仍可加入。
+    if (mode_ != Mode::kClouds || !cloud ||
+        std::none_of(cloud->points.begin(), cloud->points.end(), ValidLidarPoint)) {
+        ++invalid_drop_count_;
+        return false;
+    }
     return AddInput(lidar_id, timestamp, std::move(cloud));
 }
 
@@ -778,7 +865,13 @@ bool MultiLidarFrameAssembler::AddInput(int lidar_id, double timestamp, CloudPtr
         return false;
     }
     // [sensor-frame-tolerance]
-    if (!frame.timestamps.empty()) {
+    // 主雷达还未到时先按来源暂存。等主雷达到达再判断哪路错时，避免
+    // 第一条错时消息导致后到的同步副雷达也被拒。纯时间戳监测保留原规则。
+    const bool awaiting_primary = mode_ == Mode::kClouds && !frame.timestamps.count(config_.primary_lidar_id);
+    if (awaiting_primary && lidar_id == config_.primary_lidar_id) {
+        tolerance_drop_count_ += PruneOutsideSpan(frame.timestamps, frame.clouds, timestamp, config_.match_tolerance);
+    }
+    if (!awaiting_primary && !frame.timestamps.empty()) {
         double min_timestamp = timestamp;
         double max_timestamp = timestamp;
         for (const auto& [id, existing_timestamp] : frame.timestamps) {
@@ -823,6 +916,13 @@ void MultiLidarFrameAssembler::PromoteReady(bool force) {
         auto it = frames_.begin();
         if (!IsComplete(it->second) && !force && !IsExpired(it->first)) {
             break;
+        }
+        // 整桶到期仍无主雷达时也不融合超差点云。后续 Select 禁止用纯副雷达校正。
+        auto& pending = it->second;
+        if (mode_ == Mode::kClouds && !pending.timestamps.empty() &&
+            !pending.timestamps.count(config_.primary_lidar_id)) {
+            tolerance_drop_count_ += PruneOutsideSpan(pending.timestamps, pending.clouds,
+                                                       pending.timestamps.begin()->second, config_.match_tolerance);
         }
         // 阶段 2：按最低雷达数融合或丢弃。
         const int assembly_min_lidars = config_.adaptive_load.enabled
@@ -922,6 +1022,10 @@ FusedLidarFrame MultiLidarFrameAssembler::Assemble(const PartialFrame& frame) co
         // [sensor-fusion-transform-time]
         const double header_offset_ms = (frame.timestamps.at(id) - stats.begin_time) * 1e3;
         for (const auto& point : cloud->points) {
+            if (!ValidLidarPoint(point)) {
+                --stats.points_by_lidar[id];
+                continue;
+            }
             PointType transformed = point;
             const Vec3d p_primary = sensor->R_lidar_to_primary * point.getVector3fMap().cast<double>() +
                                     sensor->t_lidar_to_primary;

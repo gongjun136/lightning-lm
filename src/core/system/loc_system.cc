@@ -410,10 +410,6 @@ bool LocSystem::Init(const std::string &yaml_path, const std::string &map_path_o
 
     const auto imu_qos = LoadImuQoS(root);
     if (!imu_qos) return false;
-    const auto& imu_profile = imu_qos->get_rmw_qos_profile();
-    LOG(INFO) << "event=LOC_IMU_QOS IMU 输入 QoS reliability="
-              << (imu_profile.reliability == RMW_QOS_POLICY_RELIABILITY_RELIABLE ? "reliable" : "best_effort")
-              << ", depth=" << imu_profile.depth;
 
     const YAML::Node lidar_qos_config = root["system"] ? root["system"]["lidar_qos"] : YAML::Node();
     const size_t lidar_qos_depth =
@@ -467,6 +463,11 @@ bool LocSystem::Init(const std::string &yaml_path, const std::string &map_path_o
 
             ProcessIMU(imu, arrived);
         }, sensor_options);
+        const auto& profile = imu_qos->get_rmw_qos_profile();
+        LOG(INFO) << "event=LOC_IMU_QOS IMU 输入 QoS reliability="
+                  << (profile.reliability == RMW_QOS_POLICY_RELIABILITY_RELIABLE ? "reliable" : "best_effort")
+                  << ", depth=" << profile.depth
+                  << ", actual_depth=" << imu_sub_->get_actual_qos().get_rmw_qos_profile().depth;
     };
 
     // 多雷达模式只订阅主雷达 IMU，并为各点云回调保留对应雷达 ID。
@@ -543,13 +544,15 @@ bool LocSystem::Init(const std::string &yaml_path, const std::string &map_path_o
         wheel_speed_input_stats_.topic = wheel_speed_topic_;
     }
     if (wheel_speed_observation_enabled_) {
+        const auto wheel_qos = LoadWheelSpeedQoS(root);
+        if (!wheel_qos) return false;
         const int capture_id = incident_recorder_ ? incident_recorder_->Register(wheel_speed_topic_,
             "geosun_msgs/msg/SpeThrCAN4", diagnostics::IncidentRecorder::Kind::kWheelSpeed,
             [](const void* value) { return std::make_shared<rclcpp::SerializedMessage>(
                 *static_cast<const rclcpp::SerializedMessage*>(value)); }) : -1;
         wheel_speed_sub_ = node_->create_generic_subscription(
             wheel_speed_topic_, "geosun_msgs/msg/SpeThrCAN4",
-            rclcpp::QoS(rclcpp::KeepLast(50)).reliable().durability_volatile(),
+            *wheel_qos,
             [this, capture_id](std::shared_ptr<rclcpp::SerializedMessage> message) {
                 const auto arrived = std::chrono::steady_clock::now();
                 const auto& bytes = message->get_rcl_serialized_message();
@@ -571,6 +574,11 @@ bool LocSystem::Init(const std::string &yaml_path, const std::string &map_path_o
                                     << ", stamp=" << std::setprecision(16) << sample.stamp;
                 ObserveWheelSpeedInput(sample.stamp, sample.rpm, sample.torque, arrived);
             }, sensor_options);
+        const auto& profile = wheel_qos->get_rmw_qos_profile();
+        LOG(INFO) << "event=LOC_WHEEL_SPEED_QOS 轮速输入 QoS reliability="
+                  << (profile.reliability == RMW_QOS_POLICY_RELIABILITY_RELIABLE ? "reliable" : "best_effort")
+                  << ", depth=" << profile.depth
+                  << ", actual_depth=" << wheel_speed_sub_->get_actual_qos().get_rmw_qos_profile().depth;
         LOG(INFO) << "event=LOC_CAN_ENABLED 已启用轮速观测 topic=" << wheel_speed_topic_
                   << ", scale=" << std::setprecision(16)
                   << wheel_speed_scale_mps_per_rpm_ << " m/s/rpm";

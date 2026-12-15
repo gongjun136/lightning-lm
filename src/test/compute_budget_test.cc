@@ -137,6 +137,26 @@ compute_budget:
         Require(!LoadComputeBudget(root, unchanged, &error) && unchanged.ndt_max_points == 0,
                 "negative NDT cap is rejected without mutation");
     }
+    {
+        ComputeBudget limits;
+        Require(LoadComputeBudget(YAML::Load("compute_budget: {ndt_max_points: 3500, ndt_retry_max_points: 2500}"),
+                                  limits, &error), "正常和重试预算可从 YAML 加载");
+        Require(limits.TrackingNdtPointLimit(0, false) == 3500 &&
+                limits.TrackingNdtPointLimit(0, true) == 2500 &&
+                limits.TrackingNdtPointLimit(2000, true) == 2000 &&
+                limits.TrackingNdtPointLimit(4000, false) == 3500, "重试或降载不能放宽已有点数限制");
+        for (const int invalid : {-1, 99, 1000001}) {
+            YAML::Node bad;
+            bad["compute_budget"]["ndt_retry_max_points"] = invalid;
+            Require(!LoadComputeBudget(bad, limits, &error) && limits.ndt_retry_max_points == 2500,
+                    "非法重试上限不能覆盖已加载的预算");
+        }
+        limits.ndt_retry_max_points = 0;
+        Require(limits.TrackingNdtPointLimit(0, true) == 3500, "旧配置重试仍受正常上限约束");
+        limits.ndt_max_points = 0;
+        Require(limits.TrackingNdtPointLimit(0, false) == 0 &&
+                limits.TrackingNdtPointLimit(2000, true) == 2000, "没有全局限制时降载上限仍有效");
+    }
     std::cout << "compute budget tests passed\n";
     return 0;
 }

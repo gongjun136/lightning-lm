@@ -669,12 +669,20 @@ wait_for_inputs || fail "required sensor deliveries are unavailable; see ${run_d
   echo "primary_imu_topic=${imu_topic}"
   echo "recorded_imu_topics=${record_imu_topics[*]:-<disabled>}"
   echo "recorded_topics=${record_topics[*]:-<disabled>}"
-  echo "git_commit=$(git -C "${repo_dir}" rev-parse HEAD 2>/dev/null || echo unavailable)"
+  if [[ -f "${repo_dir}/../proof/commit" && ! -e "${repo_dir}/.git" ]]; then
+    echo "git_commit=$(<"${repo_dir}/../proof/commit")"
+  else
+    echo "git_commit=$(git -C "${repo_dir}" rev-parse HEAD 2>/dev/null || echo unavailable)"
+  fi
   echo "config_sha256=$(sha256sum "${config_path}" | awk '{print $1}')"
   echo "kernel=$(uname -a)"
   echo "ros_distro=${ROS_DISTRO:-unknown}"
 } >"${run_dir}/run_metadata.txt"
-git -C "${repo_dir}" status --short >"${run_dir}/git_status.txt" 2>&1 || true
+if [[ -e "${repo_dir}/.git" ]]; then
+  git -C "${repo_dir}" status --short >"${run_dir}/git_status.txt" 2>&1 || true
+else
+  echo "runtime-only" >"${run_dir}/git_status.txt"
+fi
 ros2 topic list -t >"${run_dir}/topics_at_start.txt" 2>&1 || true
 
 # [sany-lidar-start-recording]

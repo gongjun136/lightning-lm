@@ -11,7 +11,8 @@ common:
 compute_budget:
   lio_threads: 6
   ndt_threads: 4
-  ndt_max_points: 3500
+  ndt_max_points: 3500  # 跟踪时每帧所有雷达合计上限，初始化和全局重定位独立处理
+  ndt_retry_max_points: 2500  # 上一帧匹配被拒后的重试上限，与当前档位取较小值
   solid_icp_workers: 12
   solid_worker_nice: 5
 multi_lidar:
@@ -27,13 +28,15 @@ multi_lidar:
     relocalization_min_lidars: 1
     cloud_publish_min_lidars: 4
     cloud_publish_require_primary: true
-    tracking_lidar_count: 0
+    tracking_lidar_count: 3  # 主雷达必需，缺失或无效的副雷达在本帧跳过
     rotate_secondary_lidars: false
     lio_point_budgets:
     - 1500
     - 1200
     - 1000
     recovery_lio_point_budget: 2200
+    # 仅列降级档，顺序与 lio_point_budgets 的第二、第三档对应
+    ndt_degraded_point_budgets: [2500, 2000]
     predictive: true
     target_latency_sec: 0.09
     hard_latency_sec: 0.3
@@ -164,7 +167,7 @@ system:
   with_ui: false
   with_loop_closing: true
   pub_tf: false
-  online_sensor_queue_size: 200
+  online_sensor_queue_size: 1024
   online_sensor_max_lag_sec: 0.5
   online_sensor_resume_lag_sec: 0.1
   online_lidar_loc_queue_size: 1
@@ -188,10 +191,13 @@ system:
   wheel_speed_dr_max_velocity_step_mps: 0.35
   lidar_qos:
     reliability: reliable
-    depth: 16
+    depth: 32
   imu_qos:
     reliability: reliable
-    depth: 256
+    depth: 512
+  wheel_speed_qos:
+    reliability: reliable
+    depth: 512
   online_lidar_input_max_timestamp_lag_sec: 0.0
 backend:
   mode: ba_btc_hba

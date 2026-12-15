@@ -53,12 +53,14 @@ class ResourceTests(unittest.TestCase):
         self.assertTrue(declared['lio_point_budget_enabled'])
         load=declared['adaptive_load']
         self.assertEqual(load['lio_point_budgets'],[1500,1200,1000])
-        self.assertEqual(load['tracking_lidar_count'],0)
+        self.assertEqual(load['tracking_lidar_count'],3)
+        self.assertEqual(load['ndt_degraded_point_budgets'],[2500,2000])
         self.assertEqual(load['tracking_min_lidars'],1)
         self.assertFalse(load['rotate_secondary_lidars'])
         self.assertEqual(load['hard_latency_sec'],.3)
         self.assertEqual(declared['requested_effective_budget']['ndt_max_points'],3600)
         self.assertEqual(declared['compute_budget']['ndt_max_points'],3500)
+        self.assertEqual(declared['compute_budget']['ndt_retry_max_points'],2500)
         with tempfile.TemporaryDirectory() as temp:
             from resolve_sany_config import resolve
             vehicle=Path(temp)/'vehicle.yaml'

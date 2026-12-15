@@ -34,10 +34,22 @@ class LocalizedLogTests(unittest.TestCase):
                            'event=LOC_IMU_QOS_EXTRA reliability=best_effort, depth=5'):
                 path.write_text(lidar + suffix, encoding='utf-8')
                 self.assertNotIn('_imu_qos', d.log_rows(path, d.MIB, [])[1])
-            for policy, depth in (('reliable', 256), ('best_effort', 5)):
+            for policy, depth in (('reliable', 512), ('reliable', 256), ('best_effort', 5)):
                 path.write_text(f'event=LOC_IMU_QOS IMU 输入 QoS reliability={policy}, depth={depth}\n' + lidar,
                                 encoding='utf-8')
                 self.assertEqual(d.log_rows(path, d.MIB, [])[1]['_imu_qos'], dict(reliability=policy, depth=depth))
+
+    def test_motion_reader_depth_is_not_confused_with_config_or_lidar(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'runtime.log'
+            path.write_text(
+                'event=LOC_WHEEL_SPEED_QOS 轮速输入 QoS reliability=reliable, depth=512, actual_depth=256\n'
+                'event=LOC_IMU_QOS IMU 输入 QoS reliability=reliable, depth=512, actual_depth=512\n'
+                'event=LOC_LIDAR_QOS 雷达输入 QoS reliability=reliable, depth=32\n', encoding='utf-8')
+            limits = d.log_rows(path, d.MIB, [])[1]
+            self.assertEqual(limits['_wheel_speed_qos'], dict(reliability='reliable', depth=512, actual_depth=256))
+            self.assertEqual(limits['_imu_qos'], dict(reliability='reliable', depth=512, actual_depth=512))
+            self.assertEqual(limits['_lidar_qos'], dict(reliability='reliable', depth=32))
 
     def test_lidar_preprocess_rejection_is_sampled_and_separate_from_queue_and_safety(self):
         code = 'LOC_LIDAR_PREPROCESS_FAILED'

@@ -1,4 +1,8 @@
 #include "core/localization/localization.h"
+#include "io/yaml_io.h"
+#include <filesystem>
+#include <fstream>
+#include <unistd.h>
 #include "core/localization/lidar_loc/lidar_loc.h"
 #include "core/localization/pose_graph/pgo.h"
 
@@ -14,6 +18,121 @@ namespace lightning::loc {
 
 class LocalizationLockingTestPeer {
    public:
+    static bool CheckLivoxDeskew() {
+        using sensor_msgs::msg::PointCloud2;
+        using sensor_msgs::msg::PointField;
+        auto root = YAML::LoadFile(std::string(ROOT_DIR) + "config/sany/localization.yaml");
+        root.remove("sany_vehicle_config");
+        root["multi_lidar"]["enabled"] = false;
+        root["fasterlio"]["point_filter_num"] = 1;
+        // 用同一对象依次载入纳秒配置和缺省秒配置，防止上次的系数残留。
+        Localization::Options options;
+        options.online_mode_ = true;
+        Localization loc(options);
+        loc.lio_ = std::make_shared<LaserMapping>();
+        loc.lidar_loc_ = std::make_shared<LidarLoc>();
+        loc.pgo_ = std::make_shared<PGO>();
+        auto configure = [&]() {
+            char file[] = "/tmp/loc_livox_time_XXXXXX";
+            const int fd = mkstemp(file);
+            if (fd < 0) return false;
+            close(fd);
+            std::ofstream(file) << root;
+            const bool ok = loc.lio_->Init(file);
+            if (ok) loc.ConfigurePointCloudPreprocessor(YAML_IO(file));
+            std::filesystem::remove(file);
+            return ok;
+        };
+        if (!configure()) return false;
+        constexpr int epoch = 1784720155;
+        auto message = std::make_shared<PointCloud2>();
+        message->header.stamp.sec = epoch;
+        sensor_msgs::PointCloud2Modifier modifier(*message);
+        modifier.setPointCloud2Fields(7, "x", 1, PointField::FLOAT32, "y", 1, PointField::FLOAT32,
+                                      "z", 1, PointField::FLOAT32, "intensity", 1, PointField::FLOAT32,
+                                      "tag", 1, PointField::UINT8, "line", 1, PointField::UINT8,
+                                      "timestamp", 1, PointField::FLOAT64);
+        modifier.resize(3);
+        auto fill = [&](double scale) {
+            sensor_msgs::PointCloud2Iterator<float> x(*message, "x");
+            sensor_msgs::PointCloud2Iterator<double> t(*message, "timestamp");
+            for (int i = 0; i < 3; ++i, ++x, ++t) {
+                *x = 1.0F;
+                *t = (epoch + i * 0.05) * scale;
+            }
+        };
+        fill(1e9);
+        // 经过在线原始点云队列和定位预处理器。暂不提供 IMU，让本帧留在 LIO 队首。
+        loc.defer_pointcloud_preprocess_ = true;
+        loc.sensor_proc_.SetProcFunc([&](const Localization::SensorInput& input) { loc.ProcessSensorInput(input); });
+        loc.sensor_proc_.Start();
+        loc.ProcessLidarMsg(message, 0);
+        loc.sensor_proc_.Quit();
+        const auto cloud = loc.lio_->GetRecentCloud();
+        auto times_ok = [](const CloudPtr& c) {
+            return c && c->size() == 3 && std::abs(c->front().time) < 1e-3 &&
+                   std::abs(c->at(1).time - 50.0) < 1e-3 && std::abs(c->back().time - 100.0) < 1e-3;
+        };
+        if (!times_ok(cloud)) return false;
+
+        // 两种已知运动分别检验首点、中点和末点：沿 X 前进 1 m/s 或绕 Z 旋转 1 rad/s。
+        auto check_motion = [&](bool yaw) {
+            ImuProcess imu;
+            ImuProcess::InitializationOptions init_options;
+            init_options.min_duration = 0.09;
+            init_options.min_samples = 20;
+            imu.SetInitializationOptions(init_options);
+            imu.SetAccCov(Vec3d::Ones());
+            imu.SetGyrCov(Vec3d::Ones());
+            imu.SetExtrinsic(Vec3d::Zero(), Mat3d::Identity());
+            ESKF filter;
+            MeasureGroup init, scan;
+            for (int i = -20; i <= 20; ++i) {
+                auto sample = std::make_shared<IMU>();
+                sample->timestamp = epoch + 0.005 * i;
+                sample->angular_velocity.setZero();
+                sample->linear_acceleration = Vec3d(0, 0, 9.81);
+                (i <= 0 ? init : scan).imu_.push_back(sample);
+            }
+            CloudPtr out;
+            imu.Process(init, filter, out);
+            if (!imu.IsIMUInited()) return false;
+            auto state = filter.GetX();
+            state.SetVel(Vec3d(yaw ? 0.0 : 1.0, 0, 0));
+            if (yaw) {
+                auto bridge = std::make_shared<IMU>(*init.imu_.back());
+                bridge->angular_velocity = Vec3d::UnitZ();
+                imu.ResetIntegrationBridge(bridge, epoch, state);
+                for (const auto& sample : scan.imu_) sample->angular_velocity = Vec3d::UnitZ();
+            }
+            filter.ChangeX(state);
+            scan.lidar_begin_time_ = epoch;
+            scan.lidar_end_time_ = epoch + 0.1;
+            scan.scan_.reset(new PointCloudType(*cloud));
+            imu.Process(scan, filter, out);
+            if (!times_ok(out)) return false;
+            for (int i = 0; i < 3; ++i) {
+                const double dt = 0.05 * i - 0.1;
+                const Vec3d expected = yaw ? Vec3d(std::cos(dt), std::sin(dt), 0) : Vec3d(1.0 + dt, 0, 0);
+                const auto& p = out->at(i);
+                if (!((Vec3d(p.x, p.y, p.z) - expected).norm() < 1e-5)) return false;
+            }
+            return true;
+        };
+        if (!check_motion(false) || !check_motion(true)) return false;
+
+        root["fasterlio"].remove("livox_point_time_scale");
+        if (!configure()) return false;
+        fill(1.0);
+        CloudPtr seconds_cloud(new PointCloudType());
+        loc.preprocess_->Process(message, seconds_cloud);
+        if (!times_ok(seconds_cloud)) return false;
+        root["fasterlio"]["livox_point_time_scale"] = 0.0;
+        const bool rejected = !configure();
+        loc.Finish();
+        return rejected;
+    }
+
     static bool CheckDeferredPointCloud() {
         using namespace std::chrono_literals;
         using sensor_msgs::msg::PointCloud2;
@@ -422,6 +541,10 @@ int main() {
     using lightning::loc::Localization;
     using lightning::loc::LocalizationLockingTestPeer;
 
+    if (!LocalizationLockingTestPeer::CheckLivoxDeskew()) {
+        std::cerr << "定位入口的 Livox 时间换算或逐点补偿检查失败" << std::endl;
+        return 1;
+    }
     if (!LocalizationLockingTestPeer::CheckDeferredPointCloud()) {
         std::cerr << "双核原始点云的非阻塞接收、顺序、淘汰或排空检查失败" << std::endl;
         return 1;

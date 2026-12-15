@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import yaml
 from prepare_sany_dual_core_site import prepare
@@ -47,14 +48,21 @@ class SanyConfigTest(unittest.TestCase):
                         self.assertEqual(result["system"]["wheel_speed_scale_mps_per_rpm"],
                                          expected_scale[vin])
                         if mode == "localization":
-                            self.assertEqual(result["system"]["imu_qos"], {"reliability": "reliable", "depth": 256})
-                            self.assertEqual(result["system"]["lidar_qos"], {"reliability": "reliable", "depth": 16})
+                            system = result["system"]
+                            self.assertEqual(system["imu_qos"], {"reliability": "reliable", "depth": 512})
+                            self.assertEqual(system["wheel_speed_qos"], {"reliability": "reliable", "depth": 512})
+                            self.assertEqual(system["lidar_qos"], {"reliability": "reliable", "depth": 32})
+                            self.assertEqual(system["online_sensor_queue_size"], 1024)
+                            self.assertEqual(system["online_lidar_loc_queue_size"], 1)
                             load = multi["adaptive_load"]
                             self.assertEqual(load["cloud_publish_min_lidars"], count)
                             self.assertEqual(load["tracking_min_lidars"], 1)
                             self.assertEqual(load["relocalization_min_lidars"], 1)
-                            self.assertEqual(load["tracking_lidar_count"], 0)
+                            self.assertEqual(load["tracking_lidar_count"], 3)
                             self.assertEqual(load["lio_point_budgets"], [1500, 1200, 1000])
+                            self.assertEqual(load["ndt_degraded_point_budgets"], [2500, 2000])
+                            self.assertEqual(result["compute_budget"]["ndt_max_points"], 3500)
+                            self.assertEqual(result["compute_budget"]["ndt_retry_max_points"], 2500)
 
     def test_dual_core_site_matches_production_settings(self):
         self.vehicle_config()
@@ -62,15 +70,13 @@ class SanyConfigTest(unittest.TestCase):
         release = root / "release"
         prepare(release, str(release), "test_map")
         path = release / "site/localization.yaml"
+        self.assertEqual(path.read_bytes(), (CONFIG / "localization.yaml").read_bytes())
         actual = resolve(path, self.vehicle, CONFIG / "calibrations.yaml")
         expected = resolve(CONFIG / "localization.yaml", self.vehicle)
         for config in (actual, expected):
-            for key in ("base_config_path", "base_config_sha256"):
-                config["vehicle_configuration"].pop(key)
-        load = expected["multi_lidar"]["adaptive_load"]
-        self.assertEqual(load["tracking_lidar_count"], 0)
-        load["tracking_lidar_count"] = 1
+            config["vehicle_configuration"].pop("base_config_path")
         self.assertEqual(actual, expected)
+        self.assertEqual(actual["multi_lidar"]["adaptive_load"]["tracking_lidar_count"], 3)
         self.assertEqual(required_radar_roles(actual), ["front", "left", "right"])
         self.assertEqual(actual["multi_lidar"]["adaptive_load"]["cloud_publish_min_lidars"], 3)
 
@@ -92,6 +98,59 @@ class SanyConfigTest(unittest.TestCase):
         self.assertEqual(result.stdout.splitlines(), [
             "production", "1", "1", "2", str(path), str(release / "install/setup.bash"),
             str(root / "maps/test_map"), "0", "probe"])
+
+    def test_dual_core_site_preserves_custom_tracking_and_budgets(self):
+        root = Path(self.temp.name)
+        template = yaml.safe_load((CONFIG / "localization.yaml").read_bytes())
+        (root / "run_loc_dual_core.sh.in").write_bytes((CONFIG / "run_loc_dual_core.sh.in").read_bytes())
+        load = template["multi_lidar"]["adaptive_load"]
+        load["ndt_degraded_point_budgets"] = [2300, 1800]
+        template["compute_budget"]["ndt_retry_max_points"] = 2300
+        for count in (0, 1, 2, 4):
+            with self.subTest(count=count), patch("prepare_sany_dual_core_site.CONFIG", root):
+                self.vehicle_config(layout="MASTER" if count == 4 else "MASTER AND SLAVE")
+                load["tracking_lidar_count"] = count
+                load["tracking_min_lidars"] = load["relocalization_min_lidars"] = 2 if count == 2 else 1
+                source = ("# 保留现场配置\n" + yaml.safe_dump(template, sort_keys=False)).encode("utf-8")
+                (root / "localization.yaml").write_bytes(source)
+                release = root / f"release-{count}"
+                prepare(release, str(release), "test_map")
+                path = release / "site/localization.yaml"
+                self.assertEqual(path.read_bytes(), source)
+                actual = resolve(path, self.vehicle, CONFIG / "calibrations.yaml")
+                self.assertEqual(actual["multi_lidar"]["adaptive_load"]["tracking_lidar_count"], count)
+                self.assertEqual(actual["multi_lidar"]["adaptive_load"]["ndt_degraded_point_budgets"],
+                                 [2300, 1800])
+                self.assertEqual(actual["compute_budget"]["ndt_retry_max_points"], 2300)
+
+    def test_dual_core_site_rejects_invalid_tracking_count_before_staging(self):
+        root = Path(self.temp.name)
+        template = yaml.safe_load((CONFIG / "localization.yaml").read_bytes())
+        load = template["multi_lidar"]["adaptive_load"]
+        output = root / "release"
+        for count in (-1, 5, True, 1.5, 1):
+            with self.subTest(count=count), patch("prepare_sany_dual_core_site.CONFIG", root):
+                load["tracking_min_lidars"] = load["relocalization_min_lidars"] = 2
+                load["tracking_lidar_count"] = count
+                (root / "localization.yaml").write_text(yaml.safe_dump(template), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "tracking_lidar_count"):
+                    prepare(output, str(output), "test_map")
+                self.assertFalse(output.exists())
+
+    def test_runtime_only_site(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            release = Path(tmp) / "release"
+            prepare(release, "/opt/release", "test_map", runtime_only=True)
+            entry = (release / "run_loc.sh").read_text()
+            self.assertNotIn("/src/", entry)
+            self.assertIn("/opt/release/runtime", entry)
+            runtime = release / "runtime"
+            self.assertTrue((runtime / "scripts/run_sany_lidar_loc.sh").is_file())
+            self.assertTrue((runtime / "scripts/diagnose_contract.json").is_file())
+            self.assertEqual((runtime / "config/sany/localization.yaml").read_bytes(),
+                             (release / "site/localization.yaml").read_bytes())
+            self.assertFalse((runtime / ".git").exists())
+            self.assertFalse((runtime / "src").exists())
 
     def test_dual_core_site_rejects_unsafe_inputs_and_existing_output(self):
         output = Path(self.temp.name) / "staging"

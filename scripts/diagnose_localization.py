@@ -649,12 +649,19 @@ def log_rows(path, budget, warnings, reference=None, context=None,
                     config.update(fields(line))
                 if 'LOCALIZATION_DIAGNOSTIC_BUILD' in line:
                     config['_build'] = fields(line)
-                if 'event=LOC_IMU_QOS ' in line and has_event(line, 'LOC_IMU_QOS'):
-                    qos = fields(line)
-                    depth = qos.get('depth')
-                    if (qos.get('reliability') in ('reliable', 'best_effort') and
-                            isinstance(depth, float) and depth.is_integer() and depth > 0):
-                        config['_imu_qos'] = dict(reliability=qos['reliability'], depth=int(depth))
+                if '_QOS ' in line:
+                    for event, key in (('LOC_IMU_QOS', '_imu_qos'), ('LOC_LIDAR_QOS', '_lidar_qos'),
+                                       ('LOC_WHEEL_SPEED_QOS', '_wheel_speed_qos')):
+                        if not has_event(line, event):
+                            continue
+                        qos = fields(line)
+                        depth = qos.get('depth')
+                        if (qos.get('reliability') in ('reliable', 'best_effort') and
+                                isinstance(depth, float) and depth.is_integer() and depth > 0):
+                            config[key] = dict(reliability=qos['reliability'], depth=int(depth))
+                            actual = qos.get('actual_depth')
+                            if isinstance(actual, float) and actual.is_integer() and actual > 0:
+                                config[key]['actual_depth'] = int(actual)
                 if 'event=LOC_OUTPUT_SCHEDULE ' in line and has_event(line, 'LOC_OUTPUT_SCHEDULE'):
                     schedule = fields(line)
                     values = [schedule.get(k) for k in ('pose_min_ms', 'safety_min_ms')]
@@ -668,6 +675,13 @@ def log_rows(path, budget, warnings, reference=None, context=None,
                     config['_map_overlap_policy'] = dict(re.findall(r'([A-Za-z_]\w*)=([^\s,]+)', line))
                 if 'event=LOC_TUM_RECORDING ' in line and has_event(line, 'LOC_TUM_RECORDING'):
                     config['_trajectory'] = fields(line)
+                if 'loc_livox_point_time_scale=' in line and has_event(line, 'LIDAR_TYPE'):
+                    scale = number(fields(line).get('loc_livox_point_time_scale'))
+                    if scale is not None and scale > 0:
+                        config['_loc_livox_point_time_scale'] = scale
+                if 'event=LOC_COMPUTE_CONFIG ' in line and has_event(line, 'LOC_COMPUTE_CONFIG'):
+                    config['_ndt_point_budget_policy'] = {k: v for k, v in fields(line).items()
+                        if k in ('ndt_max_points', 'ndt_retry_max_points')}
                 if 'event=LIO_POINT_BUDGET_CONFIG ' in line:
                     config['_lio_point_budget_policy'] = fields(line)
             size = os.fstat(f.fileno()).st_size
@@ -1258,6 +1272,7 @@ def matching_rejection(clue):
                 evidence={k: values[k] for k in ('registration_reason', 'min_confidence', 'iterations',
                           'ndt_metrics_available', 'ndt_converged', 'ndt_max_iterations', 'ndt_epsilon',
                           'ndt_budget_exhausted', 'ndt_numerical_failure', 'ndt_transform_finite', 'ndt_confidence_finite',
+                          'ndt_point_limit', 'ndt_input_points', 'ndt_retry',
                           'raw_odom_valid', 'raw_odom_delta', 'raw_odom_limit',
                           'consecutive_rejected_matches', 'lost_frame_threshold',
                           'map_overlap_check_enabled', 'map_overlap', 'map_min_overlap',
@@ -1852,8 +1867,9 @@ def analyze(path, process, selection, warnings, log_mb=32, bag_mb=128):
                         last_event_sequence={}, event_sequence_gaps={})
     logdata, logged_limits = log_rows(log, int(log_mb * MIB), warnings, reference, context,
                                       protections, protection_window, input_timing)
-    if '_imu_qos' in logged_limits:
-        input_timing['imu_qos'] = logged_limits['_imu_qos']
+    for key in ('imu_qos', 'wheel_speed_qos', 'lidar_qos'):
+        if '_' + key in logged_limits:
+            input_timing[key] = logged_limits['_' + key]
     input_timing['status'] = 'available' if input_timing['observed_records'] else 'unavailable'
     input_timing['limitation'] = '观察点为本进程订阅回调；源时间缺口不等于已证实硬件停发，单调时钟不跨进程比较，墙钟事件时间按排出延迟估算。'
     if input_timing['lost_by_topic'] or input_timing['truncated_events'] or input_timing['event_sequence_gaps']:
@@ -2014,7 +2030,9 @@ def analyze(path, process, selection, warnings, log_mb=32, bag_mb=128):
                 static_hold=static_hold_report(context),
                 relocalization_acceptance=relocalization_acceptance_report(context),
                 output_schedule=dict(logged_limits.get('_output_schedule', {})),
+                loc_livox_point_time_scale=logged_limits.get('_loc_livox_point_time_scale'),
                 lio_point_budget_policy=dict(logged_limits.get('_lio_point_budget_policy', {})),
+                ndt_point_budget_policy=dict(logged_limits.get('_ndt_point_budget_policy', {})),
                 overlap_observations=overlap_observation_report(logged_limits.get('_map_overlap_policy', {}), context, run, process),
                 tracking_affinity=logged_limits.get('_tracking_affinity', {}),
                 compute_profile=compute_profile, input_timing=input_timing, motion_evidence=motion_evidence(latest),
@@ -2078,9 +2096,11 @@ def render(report, color=False, all_events=False):
         lines.append(f"位姿配置的最小发布间隔为 {schedule['pose_min_ms']} ms，"
                      f"Safety 发布完成后重新计时 {schedule['safety_min_ms']} ms。实际间隔需检查发布记录。")
     timing = report.get('input_timing', {})
-    if 'imu_qos' in timing:
-        qos = timing['imu_qos']
-        lines.append(f"IMU 订阅 QoS 为 {qos['reliability']}，队列深度为 {qos['depth']}。")
+    for key, label in (('imu_qos', 'IMU'), ('wheel_speed_qos', '轮速'), ('lidar_qos', '点云')):
+        if key in timing:
+            qos = timing[key]
+            actual = f"，实际深度为 {qos['actual_depth']}" if 'actual_depth' in qos else ''
+            lines.append(f"{label} 订阅 QoS 为 {qos['reliability']}，配置深度为 {qos['depth']}{actual}。")
     trajectory = report.get('trajectory_recording', {})
     if trajectory.get('sample_policy') == 'all_pose_vel':
         lines.append('后轴 TUM: 逐条记录 pose_vel 发布位姿，保留 ROS 头精确时间；周期缓冲刷新，不等于下游实收。')

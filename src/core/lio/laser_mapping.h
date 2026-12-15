@@ -214,6 +214,10 @@ class LaserMapping {
     }
     /// 设置地图定位健康状态，供自适应策略使用。
     void SetLocalizationGood(bool good) { adaptive_lidar_load_controller_.SetLocalizationGood(good); }
+    /// 异步匹配线程只反馈实际的局部匹配耗时，档位仍由前端线程统一更新。
+    void RecordTrackingMatchTime(double seconds) {
+        adaptive_lidar_load_controller_.RecordTrackingMatchTime(seconds);
+    }
     /// 原子更新最近输入传感器时间戳（s），仅接受更大的值。
     void SetLatestInputTimestamp(double timestamp) {
         double current = latest_input_sensor_timestamp_.load(std::memory_order_relaxed);
@@ -264,6 +268,8 @@ class LaserMapping {
     double GetLastFrameBeginTime() const { return measures_.lidar_begin_time_; }
     /// 获取当前同步帧扫描结束时间（s）。
     double GetLastFrameEndTime() const { return measures_.lidar_end_time_; }
+    /// 定位入口在 LIO 初始化后复制已校验的比例，两个实例各自管理点云缓存。
+    double GetLivoxPointTimeScale() const { return preprocess_->LivoxPointTimeScale(); }
     /// 获取主雷达至 IMU 的固定旋转。
     const Mat3d &GetLidarToImuRotation() const { return offset_R_lidar_fixed_; }
     /// 获取主雷达至 IMU 的固定平移（m）。

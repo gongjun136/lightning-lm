@@ -110,14 +110,14 @@ LidarLoc::LidarLoc(LidarLoc::Options options) : options_(options) {
     pcl_ndt_->setStepSize(0.1);
     pcl_ndt_->setTransformationEpsilon(0.01);
     pcl_ndt_->setMaximumIterations(20);
-    pcl_ndt_->setNumThreads(ndt_threads_);
+    pcl_ndt_->setNumThreads(compute_budget_.ndt_threads);
 
     pcl_ndt_rough_.reset(new NDTType());
     pcl_ndt_rough_->setResolution(5.0);
     pcl_ndt_rough_->setNeighborhoodSearchMethod(pclomp::DIRECT7);
     pcl_ndt_rough_->setStepSize(0.1);
     pcl_ndt_rough_->setMaximumIterations(4);
-    pcl_ndt_rough_->setNumThreads(ndt_threads_);
+    pcl_ndt_rough_->setNumThreads(compute_budget_.ndt_threads);
 
     pcl_icp_.reset(new ICPType());
     pcl_icp_->setMaximumIterations(4);
@@ -144,17 +144,17 @@ bool LidarLoc::Init(const std::string& config_path) {
     YAML_IO yaml(config_path);
     const YAML::Node root = YAML::LoadFile(config_path);
     compute::ComputeBudget compute_budget;
-    compute_budget.ndt_threads = ndt_threads_;
     std::string compute_budget_error;
     if (!compute::LoadComputeBudget(root, compute_budget, &compute_budget_error)) {
         LOG(ERROR) << "event=LOC_COMPUTE_CONFIG_INVALID 算力预算配置无效 detail=" << compute_budget_error;
         return false;
     }
-    ndt_threads_ = compute_budget.ndt_threads;
-    ndt_max_points_ = compute_budget.ndt_max_points;
-    pcl_ndt_->setNumThreads(ndt_threads_);
-    pcl_ndt_rough_->setNumThreads(ndt_threads_);
-    LOG(INFO) << "event=LOC_COMPUTE_CONFIG 激光定位算力预算 ndt_threads=" << ndt_threads_;
+    compute_budget_ = compute_budget;
+    pcl_ndt_->setNumThreads(compute_budget_.ndt_threads);
+    pcl_ndt_rough_->setNumThreads(compute_budget_.ndt_threads);
+    LOG(INFO) << "event=LOC_COMPUTE_CONFIG 激光定位算力预算 ndt_threads=" << compute_budget_.ndt_threads
+              << " ndt_max_points=" << compute_budget_.ndt_max_points
+              << " ndt_retry_max_points=" << compute_budget_.ndt_retry_max_points;
     map_frame::ExportOptions export_options;
     std::string map_frame_error;
     if (!map_frame::ReadExportOptions(root, export_options, map_frame_error)) {
@@ -634,7 +634,8 @@ bool LidarLoc::Init(const std::string& config_path) {
     return true;
 }
 
-bool LidarLoc::ProcessCloud(CloudPtr cloud_input) {
+bool LidarLoc::ProcessCloud(CloudPtr cloud_input, std::size_t degraded_ndt_limit, double scan_interval) {
+    frame_profiling_ = FrameProfiling{};
     {
         UL lock_res(result_mutex_);
         localization_result_.transient_match_rejection_ = false;
@@ -661,11 +662,10 @@ bool LidarLoc::ProcessCloud(CloudPtr cloud_input) {
     // 阶段 2：准备帧统计并运行匹配。
     const bool profiling_enabled = profiling::ComputeProfilingEnabled();
     const bool was_initialized = loc_inited_;
-    frame_profiling_ = FrameProfiling{};
     profiling::Stopwatch outer_profile_timer(profiling_enabled);
     current_scan_ = cloud_input;
     const double previous_match_stamp = localization_result_.lidar_match_stamp_;
-    Align(cloud_input);
+    Align(cloud_input, degraded_ndt_limit, scan_interval);
     // 静止保持、等待初始化等未匹配路径不能视为连续匹配成功。
     if (match_failure_recorder_ && localization_result_.lidar_match_stamp_ <= previous_match_stamp)
         match_failure_recorder_->ObserveTracking(false);
@@ -680,6 +680,8 @@ bool LidarLoc::ProcessCloud(CloudPtr cloud_input) {
                   << " input_points=" << cloud_input->size()
                   << " ndt_calls=" << frame_profiling_.ndt_calls
                   << " ndt_input_points=" << frame_profiling_.ndt_input_points
+                  << " ndt_point_limit=" << frame_profiling_.ndt_point_limit
+                  << " ndt_retry=" << frame_profiling_.ndt_retry
                   << " ndt_iterations=" << match_stats.iterations
                   << " confidence=" << match_stats.confidence
                   << " success=" << match_stats.success
@@ -1954,7 +1956,7 @@ bool LidarLoc::UpdateGlobalMap() {
     // 刷新地图时保留启动时的跟踪匹配参数。
     ndt->setTransformationEpsilon(0.01);
     ndt->setMaximumIterations(20);
-    ndt->setNumThreads(ndt_threads_);
+    ndt->setNumThreads(compute_budget_.ndt_threads);
 
     map_->SetNewTargetForNDT(ndt);
     ndt->initCompute();
@@ -1972,7 +1974,7 @@ bool LidarLoc::UpdateGlobalMap() {
         ndt_rough->setNeighborhoodSearchMethod(pclomp::DIRECT7);
         ndt_rough->setStepSize(0.1);
         ndt_rough->setMaximumIterations(4);
-        ndt_rough->setNumThreads(ndt_threads_);
+        ndt_rough->setNumThreads(compute_budget_.ndt_threads);
 
         map_->SetNewTargetForNDT(ndt_rough);
         // ndt_rough->initCompute();
@@ -2054,14 +2056,15 @@ void LidarLoc::RequestGlobalRelocalization() {
     debug_event::Emit("开始全局重定位");
 }
 
-void LidarLoc::Align(const CloudPtr& input) {
+void LidarLoc::Align(const CloudPtr& input, std::size_t degraded_ndt_limit, double scan_interval) {
     if (overlap_reset_requested_.exchange(false)) overlap_observer_.ResetContinuity();
     // 阶段 1：对齐帧时间与里程计。
     // 输入必须非空
     assert(input != nullptr);
 
     // 点云去畸变定到了结束时间，所以该点云的定位也是到结束时间的
-    double current_time = math::ToSec(input->header.stamp) + lo::lidar_time_interval;
+    const double interval = scan_interval > 0 ? scan_interval : lo::lidar_time_interval;
+    double current_time = math::ToSec(input->header.stamp) + interval;
     current_timestamp_ = current_time;
 
     if (!profiling::ReduceNonessentialOverhead()) {
@@ -2272,7 +2275,10 @@ void LidarLoc::Align(const CloudPtr& input) {
     map_->LoadOnPose(guess_from_lo);
     frame_profiling_.map_load = map_load_profile_timer.Stop();
 
-    loc_success_lo = Localize(current_pose_esti, fitness_score, input, output_cloud);  // 使用 LO 初值配准。
+    const auto match_start = std::chrono::steady_clock::now();
+    loc_success_lo = Localize(current_pose_esti, fitness_score, input, output_cloud, false, degraded_ndt_limit);
+    frame_profiling_.tracking_match_sec =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - match_start).count();
     double score_lo = fitness_score;
 
     SE3 res_of_lo = current_pose_esti;
@@ -2464,6 +2470,9 @@ void LidarLoc::Align(const CloudPtr& input) {
                      << ", ndt_confidence_finite=" << last_match_stats_.ndt_confidence_finite
                      << ", snapshot_recorder_present=" << bool(match_failure_recorder_)
                      << ", snapshot_capture_admitted=" << snapshot_admitted
+                     << ", ndt_point_limit=" << frame_profiling_.ndt_point_limit
+                     << ", ndt_input_points=" << frame_profiling_.ndt_input_points
+                     << ", ndt_retry=" << frame_profiling_.ndt_retry
                      << ", consecutive_rejected_matches=" << match_fail_count_ + 1
                      << ", lost_frame_threshold=" << options_.relocalization_lost_frame_threshold_
                      << ", iterations=" << last_match_stats_.iterations
@@ -2667,9 +2676,14 @@ bool LidarLoc::CheckLidarOdomValid(const SE3& current_pose_esti, double& delta_p
     return valid;
 }
 
-bool LidarLoc::Localize(SE3& pose, double& confidence, CloudPtr input, CloudPtr output, bool use_rough_res) {
+bool LidarLoc::Localize(SE3& pose, double& confidence, CloudPtr input, CloudPtr output, bool use_rough_res,
+                        std::size_t degraded_ndt_limit) {
     // 阶段 1：准备目标与初值。
-    const bool budget_allowed = loc_inited_ && last_match_stats_.success && !use_rough_res;
+    // 只限制常规跟踪。连续拒绝次数在里程计及地图验收后更新，也覆盖 NDT 收敛但验收失败。
+    const bool tracking = loc_inited_ && !use_rough_res;
+    frame_profiling_.ndt_retry = tracking && match_fail_count_ > 0;
+    frame_profiling_.ndt_point_limit = tracking
+        ? compute_budget_.TrackingNdtPointLimit(degraded_ndt_limit, frame_profiling_.ndt_retry) : 0;
     Eigen::Matrix4f trans;
     bool loc_success = false;
     Eigen::Matrix4f guess_pose = pose.matrix().cast<float>();
@@ -2697,7 +2711,7 @@ bool LidarLoc::Localize(SE3& pose, double& confidence, CloudPtr input, CloudPtr 
         ndt = pcl_ndt_;
     }
 
-    const auto ndt_input = budget_allowed ? SampleSpatiallyBalanced(input, ndt_max_points_, true) : input;
+    const auto ndt_input = SampleSpatiallyBalanced(input, frame_profiling_.ndt_point_limit, true);
     frame_profiling_.ndt_input_points = ndt_input->size();
     ndt->setInputSource(ndt_input);
     profiling::Stopwatch ndt_profile_timer(profiling::ComputeProfilingEnabled());

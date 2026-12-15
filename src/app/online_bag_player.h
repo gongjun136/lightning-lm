@@ -90,9 +90,11 @@ class OnlineBagPlayer {
                 ? std::getenv("SANY_WHEEL_SPEED_TOPIC")
                 : wheel_speed_topic;
         if (wheel_speed_observation_enabled && !selected_wheel_speed_topic.empty()) {
+            const auto wheel_qos = LoadWheelSpeedQoS(root);
+            if (!wheel_qos) return false;
             wheel_speed_pub_ = node_->create_generic_publisher(
                 selected_wheel_speed_topic, "geosun_msgs/msg/SpeThrCAN4",
-                rclcpp::QoS(rclcpp::KeepLast(50)).reliable());
+                *wheel_qos);
             bag_->AddHandle(selected_wheel_speed_topic, [this](const RosbagIO::MsgType& serialized) {
                 // Historical SANY bags predate TopicCommHeader. Preserve their
                 // wire layout so LocSystem's checked dual-layout decoder sees

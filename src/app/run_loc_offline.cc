@@ -656,7 +656,8 @@ int main(int argc, char** argv) {
                     lidar_loc->RequestGlobalRelocalization();
                 }
                 const auto start = std::chrono::steady_clock::now();
-                lidar_loc->ProcessCloud(scan);
+                lidar_loc->ProcessCloud(scan, lio.GetCurrentLidarSelection().ndt_max_points);
+                lio.RecordTrackingMatchTime(lidar_loc->TrackingMatchSeconds());
                 const auto end = std::chrono::steady_clock::now();
                 const double processing_ms =
                     std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(end - start).count();

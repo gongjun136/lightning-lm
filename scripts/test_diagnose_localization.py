@@ -1166,6 +1166,33 @@ class DiagnosisTest(unittest.TestCase):
         self.assertEqual(d.runtime_contract({'_build': {'contract_id': expected, 'schema': 99}}, [])['status'], 'mismatch')
         self.assertEqual(d.runtime_contract({'_build': {'contract_id': 'old'}}, [])['status'], 'mismatch')
 
+    def test_ndt_retry_point_limit_and_iteration_exhaustion_are_distinct(self):
+        self.log.write_text('event=LOC_COMPUTE_CONFIG 激光定位算力预算 ndt_threads=2 '
+                            'ndt_max_points=3500 ndt_retry_max_points=2500\n')
+        config = d.log_rows(self.log, d.MIB, [], dt.datetime(2026, 10, 28, tzinfo=dt.timezone.utc), [])[1]
+        self.assertEqual(config['_ndt_point_budget_policy'], {'ndt_max_points': 3500, 'ndt_retry_max_points': 2500})
+        rejection = 'event=LOC_MATCH_FAILED 匹配失败 rejection_reason=ndt_not_converged ndt_budget_exhausted=1'
+        old = d.matching_rejection(dict(time='t', text=rejection))
+        self.assertNotIn('ndt_retry', old['evidence'])
+        row = d.matching_rejection(dict(time='t', text=rejection +
+            ', ndt_point_limit=2000, ndt_input_points=1998, ndt_retry=1'))
+        self.assertEqual(row['evidence']['ndt_input_points'], 1998)
+        self.assertEqual(row['evidence']['ndt_point_limit'], 2000)
+        self.assertEqual(row['evidence']['ndt_retry'], 1)
+        self.assertEqual(row['evidence']['ndt_budget_exhausted'], 1)
+
+    def test_livox_scale_requires_localization_input_evidence(self):
+        def read(text):
+            self.log.write_text(text)
+            return d.log_rows(self.log, d.MIB, [], dt.datetime(2026, 10, 28, tzinfo=dt.timezone.utc), [])[1]
+
+        old = 'event=LIDAR_TYPE 使用 AVIA 雷达，点时间戳比例 scale=1e-09\n'
+        self.assertNotIn('_loc_livox_point_time_scale', read(old))
+        for value in ('nan', 'inf', '0', '-1'):
+            self.assertNotIn('_loc_livox_point_time_scale', read('event=LIDAR_TYPE loc_livox_point_time_scale=' + value))
+        new = 'event=LIDAR_TYPE 使用 AVIA 雷达，定位入口点时间戳比例 loc_livox_point_time_scale=1e-09\n'
+        self.assertEqual(read(old + new)['_loc_livox_point_time_scale'], 1e-9)
+
     def test_two_thread_ndt_and_worker_role_are_in_tracking_config(self):
         self.log.write_text('I1028 21:10:58.002000 42] event=LOC_DUAL_CORE 双核定位 cpuset=10-11 '
                             'ndt_threads=2 ndt_worker=10 relocalization=0-9\n')

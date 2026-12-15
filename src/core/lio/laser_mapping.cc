@@ -129,10 +129,8 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
         b_acc_cov = yaml["fasterlio"]["b_acc_cov"].as<float>();
         preprocess_->Blind() = yaml["fasterlio"]["blind"].as<double>();
         preprocess_->TimeScale() = yaml["fasterlio"]["time_scale"].as<double>();
-        if (yaml["fasterlio"]["livox_point_time_scale"]) {
-            preprocess_->LivoxPointTimeScale() =
-                yaml["fasterlio"]["livox_point_time_scale"].as<double>();
-        }
+        const auto livox_scale = yaml["fasterlio"]["livox_point_time_scale"];
+        preprocess_->LivoxPointTimeScale() = livox_scale ? livox_scale.as<double>() : 1.0;
         if (!std::isfinite(preprocess_->LivoxPointTimeScale()) ||
             preprocess_->LivoxPointTimeScale() <= 0.0) {
             LOG(ERROR) << "event=LIO_CONFIG_INVALID livox_point_time_scale 无效";
@@ -372,6 +370,7 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
                   << ", reorder_window=" << multi_lidar_config_.reorder_window;
         const auto& load = multi_lidar_config_.adaptive_load;
         LOG(INFO) << "event=LIO_POINT_BUDGET_CONFIG 前端点数预算配置 adaptive_enabled=" << load.enabled
+                  << " tracking_lidar_count=" << load.tracking_lidar_count
                   << " normal_max_points=" << (load.lio_point_budgets.empty() ? 0 : load.lio_point_budgets.front())
                   << " recovery_max_points=" << load.recovery_lio_point_budget
                   << " recovery_all_sources=1 query_points_capped=0";
@@ -930,6 +929,7 @@ LaserMapping::RunStatus LaserMapping::RunDetailed() {
         current_lidar_selection_.point_stride = 1;
         current_lidar_selection_.degradation_step = 0;
         current_lidar_selection_.max_points = 0;
+        current_lidar_selection_.ndt_max_points = 0;
     }
     selection_timing = selection_profile_timer.Stop();
 

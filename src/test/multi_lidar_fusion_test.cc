@@ -355,6 +355,14 @@ void TestSpatialBudgetAndRecovery() {
     for (const auto& p : proportional->points) primary_count += p.lidar_id == 0;
     Require(proportional->size() == 100 && primary_count == 90,
             "NDT sampling preserves source density instead of reweighting the objective");
+    auto sparse = MakeCloud(6.0)->front();
+    sparse.lidar_id = 2;
+    unequal->push_back(sparse);
+    const auto with_sparse = lightning::SampleSpatiallyBalanced(unequal, 100, true);
+    std::array<int, 3> kept{};
+    for (const auto& p : with_sparse->points) ++kept.at(p.lidar_id);
+    Require(with_sparse->size() == 100 && kept[0] == 89 && kept[1] == 10 && kept[2] == 1,
+            "降载后保留稀疏的有效来源且总点数不增加");
 
     MultiLidarConfig config = MakeConfig();
     config.lidars.resize(3);
@@ -421,6 +429,130 @@ void TestSpatialBudgetAndRecovery() {
     Require(controller.Select(stats).max_points == 2200, "map loss uses the recovery budget");
 }
 
+void TestThreeLidarSourceValidity() {
+    auto config = MakeConfig();
+    config.lidars.resize(3);
+    auto& load = config.adaptive_load;
+    load.enabled = true;
+    load.tracking_lidar_count = 3;
+    load.tracking_min_lidars = load.relocalization_min_lidars = 1;
+    load.cloud_publish_min_lidars = 3;
+    load.point_strides = {1, 1, 1};
+    load.lio_point_budgets = {1500, 1200, 1000};
+    load.ndt_degraded_point_budgets = {2500, 2000};
+    AdaptiveLidarLoadController controller;
+    controller.Reset(config);
+    controller.SetLocalizationGood(true);
+    for (int n = 0; n < 90; ++n) controller.Observe(0.18, 0.21, true);
+    MultiLidarFrameAssembler assembler(config);
+    FusedLidarFrame frame;
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    Require(!assembler.AddCloud(2, 100., CloudPtr(new PointCloudType)) &&
+                !assembler.AddCloud(2, 100., MakeCloud(nan)) &&
+                !assembler.AddCloud(2, 100., MakeCloud(2., nan)) &&
+                !assembler.AddCloud(2, nan, MakeCloud(2.)) && assembler.InvalidDropCount() == 4,
+            "空源、无有效点和非有限时间戳均计入无效输入");
+    auto mixed = MakeCloud(1.);
+    mixed->push_back(MakeCloud(nan)->front());
+    mixed->push_back(MakeCloud(3., std::numeric_limits<double>::infinity())->front());
+    Require(assembler.AddCloud(0, 100., MakeCloud(0.)) && assembler.AddCloud(1, 100., mixed),
+            "保留混合源内的有效点");
+    assembler.Flush();
+    Require(assembler.PopReady(frame) && frame.stats.partial &&
+                frame.stats.missing_lidar_ids == std::vector<int>({2}) &&
+                frame.stats.points_by_lidar.at(2) == 0 && frame.stats.points_by_lidar.at(1) == 1 &&
+                frame.cloud->size() == 2 && frame.stats.merged_points == 2 && mixed->size() == 3,
+            "无效源按缺失处理，混合坏点不进入融合与统计，原始输入保持不变");
+    const auto pair = controller.Select(frame.stats);
+    Require(pair.lidar_ids == std::vector<int>({0, 1}) && !controller.CanPublishCloud(frame.stats) &&
+                pair.max_points == 1000 && pair.ndt_max_points == 2000,
+            "只用两路有效源校正，不发布残缺云");
+
+    Require(assembler.AddCloud(2, 100.11, MakeCloud(2.)) &&
+                assembler.AddCloud(0, 100.10, MakeCloud(0.)) &&
+                assembler.AddCloud(1, 100.101, MakeCloud(1.)) &&
+                assembler.ToleranceDropCount() == 1,
+            "先到的错时侧雷达不能挤掉主雷达");
+    assembler.Flush();
+    Require(assembler.PopReady(frame) && frame.stats.missing_lidar_ids == std::vector<int>({2}) &&
+                controller.Select(frame.stats).lidar_ids == std::vector<int>({0, 1}),
+            "错时源不参与校正");
+    Require(assembler.AddCloud(0, 100.2, MakeCloud(0.)) &&
+                !assembler.AddCloud(1, 100.2, MakeCloud(nan)) &&
+                assembler.AddCloud(1, 100.2, MakeCloud(1.)) &&
+                assembler.AddCloud(2, 100.2, MakeCloud(2.)) && assembler.PopReady(frame),
+            "异常不会占用有效重传位置，侧雷达恢复后立即重新加入");
+    auto all = controller.Select(frame.stats);
+    Require(all.lidar_ids == std::vector<int>({0, 1, 2}) && all.ndt_max_points == 2000 &&
+                frame.cloud->size() == 3 && controller.CanPublishCloud(frame.stats),
+            "持续超载的最低点数档仍使用完整三路并恢复发布");
+    Require(!assembler.AddCloud(0, 100.3, MakeCloud(nan)) &&
+                assembler.AddCloud(1, 100.3, MakeCloud(1.)) &&
+                assembler.AddCloud(2, 100.3, MakeCloud(2.)), "主雷达无有效点");
+    assembler.Flush();
+    Require(assembler.PopReady(frame) && controller.Select(frame.stats).lidar_ids.empty() &&
+                !controller.CanPublishCloud(frame.stats), "主雷达不可用时禁止纯侧雷达校正");
+    Require(assembler.AddCloud(1, 100.410, MakeCloud(1.)) &&
+                assembler.AddCloud(2, 100.401, MakeCloud(2.)) &&
+                assembler.AddCloud(0, 100.400, MakeCloud(0.)), "主雷达最后到达");
+    assembler.Flush();
+    Require(assembler.PopReady(frame) && frame.stats.present_lidar_ids == std::vector<int>({0, 2}) &&
+                controller.Select(frame.stats).lidar_ids == std::vector<int>({0, 2}),
+            "主雷达最后到达时保留同步的副雷达");
+    Require(assembler.AddCloud(1, 100.510, MakeCloud(1.)) &&
+                assembler.AddCloud(2, 100.501, MakeCloud(2.)), "副雷达超差时等待主雷达");
+    assembler.Flush();
+    Require(assembler.PopReady(frame) && frame.cloud->size() == 1 &&
+                controller.Select(frame.stats).lidar_ids.empty(), "无主雷达超时也不能融合超差来源");
+}
+
+void TestTrackingMatchLoadFeedback() {
+    auto config = MakeConfig();
+    config.lidars.resize(3);
+    auto& load = config.adaptive_load;
+    load.enabled = load.predictive = true;
+    load.tracking_lidar_count = 3;
+    load.lio_point_budgets = {1500, 1200, 1000};
+    load.ndt_degraded_point_budgets = {2500, 2000};
+    load.target_latency_sec = 0.09;
+    load.degrade_consecutive_frames = 1;
+    load.recover_consecutive_frames = 2;
+    AdaptiveLidarLoadController controller;
+    controller.Reset(config);
+    controller.SetLocalizationGood(true);
+    const auto full = MakeFrameStats({0, 1, 2});
+    controller.RecordTrackingMatchTime(0.12);
+    controller.RecordTrackingMatchTime(0.01);
+    controller.Observe(0.01, 0.01, true);
+    auto selected = controller.Select(full, 0.01);
+    Require(selected.degradation_step == 1 && selected.ndt_max_points == 2500 &&
+                selected.lidar_ids.size() == 3,
+            "采用最慢一次 NDT 耗时降载一档，前端预测不重复降载");
+    controller.Observe(0.01, 0.01, true);
+    Require(controller.DegradationStep() == 1, "慢匹配只消费一次");
+    controller.RecordTrackingMatchTime(0.06);
+    controller.Observe(0.01, 0.01, true);
+    Require(controller.DegradationStep() == 1, "匹配未恢复至低负载时不升级");
+    for (int i = 0; i < 2; ++i) {
+        controller.RecordTrackingMatchTime(std::numeric_limits<double>::quiet_NaN());
+        controller.RecordTrackingMatchTime(std::numeric_limits<double>::infinity());
+        controller.RecordTrackingMatchTime(-1.);
+        controller.Observe(0.01, 0.01, true);
+    }
+    Require(controller.Select(full).ndt_max_points == 0, "无效反馈不影响连续轻载恢复");
+    controller.RecordTrackingMatchTime(1.);
+    controller.Reset(config);
+    controller.SetLocalizationGood(true);
+    controller.Observe(0.01, 0.01, true);
+    Require(controller.DegradationStep() == 0, "重置清空上轮反馈");
+    load.ndt_degraded_point_budgets.clear();
+    controller.Reset(config);
+    controller.SetLocalizationGood(true);
+    controller.RecordTrackingMatchTime(1.);
+    controller.Observe(0.01, 0.01, true);
+    Require(controller.DegradationStep() == 0, "未配置 NDT 档位时忽略匹配耗时");
+}
+
 void TestFormalSanyAdaptiveConfigs() {
     const YAML::Node base = YAML::LoadFile(std::string(ROOT_DIR) + "config/sany/localization.yaml");
     const YAML::Node registry = YAML::LoadFile(std::string(ROOT_DIR) + "config/sany/calibrations.yaml");
@@ -448,8 +580,8 @@ void TestFormalSanyAdaptiveConfigs() {
                         config.match_tolerance == 0.02 &&
                         config.adaptive_load.tracking_min_lidars == 1 &&
                         config.adaptive_load.relocalization_min_lidars == 1 &&
-                        config.adaptive_load.tracking_lidar_count == 0,
-                    "single-lidar correction remains available under load");
+                        config.adaptive_load.tracking_lidar_count == 3,
+                    "健康跟踪优先三路，缺侧雷达时允许仅主雷达校正");
             Require(config.adaptive_load.lio_point_budgets == std::vector<int>({1500, 1200, 1000}),
                     "共享配置的 LIO 点数预算应为 1500/1200/1000");
             Require(config.adaptive_load.recovery_lio_point_budget == 2200,
@@ -461,10 +593,27 @@ void TestFormalSanyAdaptiveConfigs() {
                 Require(!lightning::LoadMultiLidarConfig(bad, rejected, &error),
                         "invalid recovery budgets are rejected");
             }
+            Require(config.adaptive_load.ndt_degraded_point_budgets == std::vector<int>({2500, 2000}),
+                    "NDT 降载点数档应为 2500/2000");
+            for (const auto& invalid : std::vector<std::vector<int>>{{2500}, {2500, 2000, 1000},
+                                                                     {1000001, 100}, {2500, 99}, {1000, 2000}}) {
+                auto bad = YAML::Clone(root);
+                bad["multi_lidar"]["adaptive_load"]["ndt_degraded_point_budgets"] = invalid;
+                MultiLidarConfig rejected;
+                Require(!lightning::LoadMultiLidarConfig(bad, rejected, &error),
+                        "拒绝 NDT 降载档数、范围和顺序错误");
+            }
+            auto legacy = YAML::Clone(root);
+            legacy["multi_lidar"]["adaptive_load"].remove("ndt_degraded_point_budgets");
+            legacy["multi_lidar"]["adaptive_load"]["tracking_lidar_count"] = 0;
+            MultiLidarConfig old;
+            Require(lightning::LoadMultiLidarConfig(legacy, old, &error) &&
+                        old.adaptive_load.ndt_degraded_point_budgets.empty(), "兼容未配置 NDT 降载上限");
             Require(config.adaptive_load.predictive &&
                         config.adaptive_load.hard_latency_sec == 0.3 &&
-                        root["compute_budget"]["ndt_max_points"].as<int>() == 3500,
-                    "共享配置保持预测降级、0.3 秒硬延迟门槛及 3500 点 NDT 预算");
+                        root["compute_budget"]["ndt_max_points"].as<int>() == 3500 &&
+                        root["compute_budget"]["ndt_retry_max_points"].as<int>() == 2500,
+                    "正常 NDT 总预算 3500，失败重试预算 2500");
             MultiLidarFrameAssembler assembler(config);
             const std::array<double, 4> offsets = {0.0, 0.001, 0.010, 0.002};
             for (int id = 0; id < count; ++id) {
@@ -489,18 +638,17 @@ void TestFormalSanyAdaptiveConfigs() {
             controller.Observe(0.01, 0.01, true);
             auto full = count == 3 ? MakeFrameStats({0, 1, 2}) : MakeFrameStats({0, 1, 2, 3});
             auto selection = controller.Select(full);
-            Require(selection.lidar_ids.size() == static_cast<std::size_t>(count) &&
-                        selection.max_points == 1500,
-                    "正常跟踪从全部配置雷达及 1500 点预算开始");
-            for (int step = 1; step <= count + 1; ++step) {
+            Require(selection.lidar_ids.size() == 3 && selection.max_points == 1500 &&
+                        selection.ndt_max_points == 0, "健康跟踪时使用三路和全局 NDT 预算");
+            for (int step = 1; step <= 100; ++step) {
                 controller.Observe(0.07, 0.1, true);
                 selection = controller.Select(full);
-                const int expected_count = step <= 2 ? count : count - (step - 2);
-                Require(selection.lidar_ids.size() == static_cast<std::size_t>(expected_count) &&
-                            selection.lidar_ids.front() == 0,
-                        "point budgets degrade first, then secondary lidars down to primary only");
-                Require(selection.max_points == (step == 1 ? 1200 : 1000),
-                        "点数先降至 1200 再降至 1000，减少雷达路数时保持 1000 点预算");
+                Require(selection.lidar_ids.size() == 3 && selection.lidar_ids.front() == 0 &&
+                            selection.point_stride == 1 && selection.degradation_step == (step == 1 ? 1 : 2),
+                        "持续超载时不因计算压力减少雷达来源");
+                Require(selection.max_points == (step == 1 ? 1200 : 1000) &&
+                            selection.ndt_max_points == (step == 1 ? 2500 : 2000),
+                        "LIO 与 NDT 预算随同一帧的档位下降");
             }
             Require(controller.CanPublishCloud(full),
                     "tracking selection does not trim the complete publication cloud");
@@ -519,10 +667,25 @@ void TestFormalSanyAdaptiveConfigs() {
             Require(controller.Select(MakeFrameStats({0})).lidar_ids == std::vector<int>({0}),
                     "recovery can still attempt observations when only primary is available");
             controller.SetLocalizationGood(true);
-            for (int i = 0; i < 75 * (count + 1); ++i) controller.Observe(0.01, 0.01, true);
-            Require(controller.Select(full).lidar_ids.size() == static_cast<std::size_t>(count) &&
-                        controller.Select(full).max_points == 1500,
-                    "负载恢复后逐步恢复全部雷达和 1500 点初始预算");
+            for (int stage = 1; stage >= 0; --stage) {
+                for (int i = 0; i < 75; ++i) controller.Observe(0.01, 0.01, true);
+                selection = controller.Select(full);
+                Require(selection.degradation_step == stage && selection.lidar_ids.size() == 3 &&
+                            selection.max_points == (stage ? 1200 : 1500) &&
+                            selection.ndt_max_points == (stage ? 2500 : 0),
+                        "连续 75 帧轻载后恢复一档，三路来源保持不变");
+            }
+            controller.Reset(old);
+            controller.SetLocalizationGood(true);
+            for (int i = 0; i < count + 1; ++i) controller.Observe(0.07, 0.1, true);
+            selection = controller.Select(full);
+            Require(selection.lidar_ids == std::vector<int>({0}) && selection.ndt_max_points == 0,
+                    "旧版动态选源仍可退至主雷达");
+            old.adaptive_load.ndt_degraded_point_budgets = {2500, 2000};
+            controller.Reset(old);
+            controller.SetLocalizationGood(true);
+            for (int i = 0; i < count + 1; ++i) controller.Observe(0.07, 0.1, true);
+            Require(controller.Select(full).ndt_max_points == 2000, "超过点数档位后沿用最后一档");
         }
     }
 }
@@ -539,6 +702,8 @@ int main() {
     TestBodyAlignedSelfPointFilter();
     TestAdaptiveLoadOrderAndQualityGate();
     TestAdaptiveCloudPublicationAndPointSelection();
+    TestThreeLidarSourceValidity();
+    TestTrackingMatchLoadFeedback();
     TestFormalSanyAdaptiveConfigs();
     TestSpatialBudgetAndRecovery();
     std::cout << "multi_lidar_fusion_test passed" << std::endl;

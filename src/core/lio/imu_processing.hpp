@@ -323,7 +323,7 @@ inline bool ImuProcess::InitializationReady() const {
  * 以下名称与函数体中的“阶段 1”至“阶段 4”对应，可按阶段定位源码。
  *
  * @note 积分起点取 kf_state 的真实时间戳；PredictTo() 不将负间隔改成正向积分。
- * 点内 time 使用毫秒，位姿 offset_time 使用秒；当前逐点循环排除 points.begin()，时间异常点也跳过补偿。
+ * 点内 time 使用毫秒，位姿 offset_time 使用秒；仅补偿落在有效预测区间内的点，包含区间起点。
  * pcl_out 与 meas.scan_ 共享点云，排序及坐标更新会修改该点云对象。
  *
  * @param meas 当前激光帧和同步 IMU，调用者保证 IMU 非空且已经初始化。
@@ -469,8 +469,8 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
     if (pcl_out->empty()) {
         return;
     }
-    // 从后向前处理满足内层循环条件的点，补偿到扫描结束时刻；points.begin() 不进入该循环。
-    auto it_pcl = pcl_out->points.end() - 1;
+    // 反向遍历到首点，同一时间的回波按相同的位姿补偿。
+    auto it_pcl = pcl_out->points.rbegin();
     for (auto it_kp = imu_pose_.end() - 1; it_kp != imu_pose_.begin(); it_kp--) {
         auto head = it_kp - 1;  // 当前时间区间起始位姿
         auto tail = it_kp;      // 当前时间区间结束位姿
@@ -483,9 +483,9 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
         angvel_avr = (tail->gyr);  // 区间内的角速度（平均）
         // 处理当前时间区间内且满足下面循环条件的点。
         // [imu-point-time-gate]
-        for (; it_pcl->time / double(1000) > head->offset_time && it_pcl != pcl_out->points.begin(); it_pcl--) {
+        for (; it_pcl != pcl_out->points.rend() && it_pcl->time * 1e-3 >= head->offset_time; ++it_pcl) {
             // 点的time通常是毫秒，这里转成秒，并得到它相对当前IMU区间起点head的时间差。
-            dt = it_pcl->time / double(1000) - head->offset_time;
+            dt = it_pcl->time * 1e-3 - head->offset_time;
 
             /// dt 有时候存在非法数据
             if (dt < 0 || dt > lo::lidar_time_interval) {
@@ -523,10 +523,6 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
             it_pcl->x = p_compensate(0);
             it_pcl->y = p_compensate(1);
             it_pcl->z = p_compensate(2);
-
-            // if (it_pcl == pcl_out->points.begin()) {
-            //     break;
-            // }
         }
     }
 }

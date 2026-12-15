@@ -23,6 +23,7 @@
 #include "core/localization/localization_result.h"
 #include "core/localization/point_to_plane_registration.h"
 #include "core/maps/tiled_map.h"
+#include "utils/compute_budget.h"
 #include "utils/compute_profiling.h"
 #include "utils/match_failure_recorder.h"
 #include "utils/tracking_overlap_policy.h"
@@ -207,7 +208,8 @@ class LidarLoc {
      * 2. <b>准备帧统计并运行匹配</b>：重置帧统计、保存输入点云，交给 Align() 处理初始化、静止或跟踪分支。
      * 3. <b>记录耗时并结束处理</b>：启用统计时记录匹配结果及各步骤耗时；函数随后返回 true，不以此替代定位有效标志。
      */
-    bool ProcessCloud(CloudPtr cloud_input);
+    bool ProcessCloud(CloudPtr cloud_input, std::size_t degraded_ndt_limit = 0, double scan_interval = 0.0);
+    double TrackingMatchSeconds() const { return frame_profiling_.tracking_match_sec; }
 
     /**
      * @brief 校验并缓存 DR 状态；帧处理时再按时间关联。
@@ -274,7 +276,8 @@ class LidarLoc {
      * @return 局部配准通过基础检查返回 true；Align() 仍须检查里程计增量和可选地图一致性。
      * @see @ref loc_read_acceptance "局部配准通过后还要验证什么"
      */
-    bool Localize(SE3& pose, double& confidence, CloudPtr input, CloudPtr output, bool use_rough_res = false);
+    bool Localize(SE3& pose, double& confidence, CloudPtr input, CloudPtr output, bool use_rough_res = false,
+                  std::size_t degraded_ndt_limit = 0);
 
     /// 设置可选显示窗口。
     void SetUI(std::shared_ptr<ui::PangolinWindow> ui) { ui_ = ui; }
@@ -322,7 +325,7 @@ class LidarLoc {
      * @param input 已通过 ProcessCloud() 基础检查的定位点云。
      * @see @ref loc_read_prior "地图匹配初值", @ref loc_read_recovery "拒绝匹配后的状态"
      */
-    void Align(const CloudPtr& input);
+    void Align(const CloudPtr& input, std::size_t degraded_ndt_limit, double scan_interval);
 
     /**
      * @brief 按帧时间插值或受限外推 LO 位姿，并用匹配量测更新速度。
@@ -481,14 +484,16 @@ class LidarLoc {
         profiling::TimingSample dynamic_map;  ///< 本帧更新动态图层的耗时。
         profiling::TimingSample recover_pose_io;  ///< 本帧记录恢复位姿的 I/O 耗时。
         profiling::TimingSample relocalization_poll;  ///< 本帧检查重定位任务结果的耗时。
+        double tracking_match_sec = 0.0;  ///< 当前局部跟踪匹配耗时，不含初始化和重定位。
+        std::size_t ndt_point_limit = 0;  ///< 本帧 NDT 实际使用的点数上限，0 表示不限。
+        bool ndt_retry = false;  ///< 上一轮局部跟踪被拒后重试。
         int ndt_calls = 0;  ///< 本帧调用 NDT 的次数。
         std::size_t ndt_input_points = 0;  ///< 本帧最近一次 NDT 调用的输入点数，多次调用时不累计。
     } frame_profiling_;  ///< 合格点云帧开始时重置的计时和工作量统计。
 
     // 成员变量
     Options options_;  ///< 跟踪、地图更新与重定位配置。
-    int ndt_threads_ = 4;  ///< NDT 匹配使用的并行线程上限。
-    std::size_t ndt_max_points_ = 0;  ///< 已初始化、上一匹配成功且使用细分辨率时的 NDT 输入点数上限，0 表示不限制。
+    compute::ComputeBudget compute_budget_;  ///< NDT 线程数、正常跟踪及失败重试预算。
 
     std::mutex match_mutex_;  ///< 保护匹配器替换及 Localize() 中的配准操作。
 

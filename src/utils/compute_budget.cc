@@ -148,6 +148,14 @@ bool ValidateCpuAffinity(const std::string& value, std::string* error) {
 
 }  // namespace
 
+std::size_t ComputeBudget::TrackingNdtPointLimit(std::size_t degraded_limit, bool retry) const {
+    std::size_t limit = ndt_max_points;
+    if (degraded_limit && (!limit || degraded_limit < limit)) limit = degraded_limit;
+    const std::size_t retry_limit = ndt_retry_max_points;
+    if (retry && retry_limit && (!limit || retry_limit < limit)) limit = retry_limit;
+    return limit;
+}
+
 bool LoadComputeBudget(const YAML::Node& root, ComputeBudget& budget,
                        std::string* error) {
     // 阶段 1：加载候选配置。
@@ -157,6 +165,7 @@ bool LoadComputeBudget(const YAML::Node& root, ComputeBudget& budget,
     if (!ReadYamlValue(config, "lio_threads", candidate.lio_threads, error) ||
         !ReadYamlValue(config, "ndt_threads", candidate.ndt_threads, error) ||
         !ReadYamlValue(config, "ndt_max_points", candidate.ndt_max_points, error) ||
+        !ReadYamlValue(config, "ndt_retry_max_points", candidate.ndt_retry_max_points, error) ||
         !ReadYamlValue(config, "solid_icp_workers", candidate.solid_icp_workers, error) ||
         !ReadYamlValue(config, "solid_worker_nice", candidate.solid_worker_nice,
                        error) ||
@@ -176,6 +185,11 @@ bool LoadComputeBudget(const YAML::Node& root, ComputeBudget& budget,
     if (candidate.ndt_max_points != 0 &&
         (candidate.ndt_max_points < 100 || candidate.ndt_max_points > 1000000)) {
         if (error) *error = "compute_budget.ndt_max_points must be 0 or in [100, 1000000]";
+        return false;
+    }
+    if (candidate.ndt_retry_max_points != 0 &&
+        (candidate.ndt_retry_max_points < 100 || candidate.ndt_retry_max_points > 1000000)) {
+        if (error) *error = "compute_budget.ndt_retry_max_points must be 0 or in [100, 1000000]";
         return false;
     }
     if (!ValidateValue("compute_budget.lio_threads", candidate.lio_threads, error) ||

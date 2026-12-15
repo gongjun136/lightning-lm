@@ -44,6 +44,7 @@ struct AdaptiveLidarLoadConfig {
     int tracking_lidar_count = 0;  ///< 0 表示按原有自适应策略决定雷达数量。
     bool rotate_secondary_lidars = false;  ///< 是否轮换参与跟踪的辅助雷达。
     bool predictive = false;  ///< 是否结合预测处理耗时提前调整预算。
+    std::vector<int> ndt_degraded_point_budgets;  ///< 从降载第 1 档开始的 NDT 点数上限；空表沿用全局预算。
 };
 
 /// @brief 多雷达组帧、外参与自适应负载配置。
@@ -150,10 +151,11 @@ struct AdaptiveLidarSelection {
     int point_stride = 1;  ///< 当前定位点云的采样步长。
     int degradation_step = 0;  ///< 该次选择对应的降载级别。
     std::size_t max_points = 0;  ///< 体素过滤后的点数上限，0 表示不限制。
+    std::size_t ndt_max_points = 0;  ///< 本帧 NDT 附加上限；0 只使用 NDT 自身的预算。
 };
 
 /** @brief 根据负载与健康状态选择雷达和点数预算。
- * @note 仅定位健康标志使用原子变量；其他状态的并发访问需由调用者同步。
+ * @note 地图匹配线程可写定位健康标志与耗时反馈；其他状态的并发访问需由调用者同步。
  */
 class AdaptiveLidarLoadController {
    public:
@@ -161,6 +163,8 @@ class AdaptiveLidarLoadController {
     void Reset(const MultiLidarConfig& config);
     /// 设置地图定位是否健康。
     void SetLocalizationGood(bool good) { localization_good_ = good; }
+    /// 汇总两次 Observe 之间最慢一次跟踪匹配，单位秒。未配置 NDT 降载档时忽略。
+    void RecordTrackingMatchTime(double seconds);
     // 根据处理耗时、滞后（均为秒）和跟踪健康度更新降载状态，详见定义。
     void Observe(double processing_sec, double latency_sec, bool tracking_healthy);
 
@@ -184,6 +188,7 @@ class AdaptiveLidarLoadController {
 
     MultiLidarConfig config_;  ///< 雷达组帧及自适应降载配置。
     std::atomic_bool localization_good_{false};  ///< 地图定位是否健康，可否使用跟踪阶段的降载策略。
+    std::atomic<double> pending_match_sec_{-1.0};  ///< 负值关闭反馈，0 表示本轮暂无样本。
     int degradation_step_ = 0;  ///< 当前雷达与点数预算的降载级别。
     int overload_frames_ = 0;  ///< 连续满足降载条件的帧数。
     int recovery_frames_ = 0;  ///< 连续满足恢复条件的帧数。

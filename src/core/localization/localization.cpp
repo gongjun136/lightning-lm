@@ -10,6 +10,7 @@
 #include <stdexcept>
 
 #include "common/debug_event.h"
+#include "common/options.h"
 #include "core/localization/lidar_loc/lidar_loc.h"
 #include "core/localization/localization.h"
 
@@ -290,10 +291,16 @@ bool Localization::Init(const std::string& yaml_path, const std::string& global_
     if (options_.online_mode_) high_frequency_output_proc_.Start();
 
     // 阶段 6：完成点云预处理配置。
-    /// 预处理器
+    ConfigurePointCloudPreprocessor(yaml);
+    return true;
+}
+
+void Localization::ConfigurePointCloudPreprocessor(const YAML_IO& yaml) {
     preprocess_.reset(new PointCloudPreprocess());
     preprocess_->Blind() = yaml.GetValue<double>("fasterlio", "blind");
     preprocess_->TimeScale() = yaml.GetValue<double>("fasterlio", "time_scale");
+    // 此入口先转为 CloudPtr，再交给 LIO，不会经过 LIO 自己的 PointCloud2 预处理器。
+    preprocess_->LivoxPointTimeScale() = lio_->GetLivoxPointTimeScale();
     int lidar_type = yaml.GetValue<int>("fasterlio", "lidar_type");
     preprocess_->NumScans() = yaml.GetValue<int>("fasterlio", "scan_line");
     preprocess_->PointFilterNum() = yaml.GetValue<int>("fasterlio", "point_filter_num");
@@ -305,7 +312,8 @@ bool Localization::Init(const std::string& yaml_path, const std::string& global_
     LOG(INFO) << "event=LIDAR_TYPE 雷达类型 lidar_type=" << lidar_type;
     if (lidar_type == 1) {
         preprocess_->SetLidarType(LidarType::AVIA);
-        LOG(INFO) << "event=LIDAR_TYPE 使用 AVIA 雷达";
+        LOG(INFO) << "event=LIDAR_TYPE 使用 AVIA 雷达，定位入口点时间戳比例 loc_livox_point_time_scale="
+                  << preprocess_->LivoxPointTimeScale();
     } else if (lidar_type == 2) {
         preprocess_->SetLidarType(LidarType::VELO32);
         LOG(INFO) << "event=LIDAR_TYPE 使用 Velodyne 32 线雷达";
@@ -318,8 +326,6 @@ bool Localization::Init(const std::string& yaml_path, const std::string& global_
     } else {
         LOG(WARNING) << "event=LIDAR_TYPE_UNKNOWN 未知的 lidar_type";
     }
-
-    return true;
 }
 
 void Localization::ProcessLidarMsg(const sensor_msgs::msg::PointCloud2::SharedPtr cloud) {
@@ -631,14 +637,15 @@ void Localization::DrainLioOutputs() {
         }
         lidar_loc_input.publication_eligible = lio_->CanPublishCurrentCloud();
         const auto& selection = lio_->GetCurrentLidarSelection();
+        lidar_loc_input.scan_interval = lo::lidar_time_interval;
+        lidar_loc_input.degraded_ndt_limit = selection.ndt_max_points;
         const auto& multi_config = lio_->GetMultiLidarConfig();
         const auto wheel_stats = lio_->GetWheelSpeedDrStats();
         {
             std::lock_guard<std::mutex> stats_lock(runtime_stats_mutex_);
             runtime_stats_.adaptive_lidar_load_enabled =
                 multi_config.adaptive_load.enabled;
-            runtime_stats_.adaptive_lidar_degradation_step =
-                lio_->GetAdaptiveLidarDegradationStep();
+            runtime_stats_.adaptive_lidar_degradation_step = selection.degradation_step;
             runtime_stats_.selected_lidar_point_stride = selection.point_stride;
             runtime_stats_.selected_lidar_ids = selection.lidar_ids;
             runtime_stats_.current_frame_lidar_ids =
@@ -1233,7 +1240,8 @@ void Localization::LidarLocProcCloud(const LidarLocInput& input) {
     const CloudPtr& scan_undist = input.localization_cloud;
 
     profiling::Stopwatch process_cloud_profile_timer(profiling_enabled);
-    lidar_loc_->ProcessCloud(scan_undist);
+    lidar_loc_->ProcessCloud(scan_undist, input.degraded_ndt_limit, input.scan_interval);
+    lio_->RecordTrackingMatchTime(lidar_loc_->TrackingMatchSeconds());
     const profiling::TimingSample process_cloud_timing = process_cloud_profile_timer.Stop();
 
     // 阶段 2：读取结果并检查恢复状态。
