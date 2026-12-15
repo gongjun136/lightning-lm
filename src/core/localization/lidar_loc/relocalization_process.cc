@@ -19,13 +19,14 @@ using Clock = RelocalizationChannel::Clock;
 using namespace std::chrono_literals;
 using Pose = std::array<double, 7>;
 constexpr std::size_t kMaxPoints = 500000;
-constexpr std::uint64_t kProtocol = 0x4c4f435f49504301ULL;
+constexpr std::uint64_t kProtocol = 0x4c4f435f49504302ULL;
 
 // 只在本机同一构建的父子进程之间传输固定大小、无指针的数据。
 struct Request {
     std::uint64_t protocol = kProtocol, sequence = 0, generation = 0, stamp = 0, count = 0;
     double timestamp = 0;
     Pose odometry{};
+    ReachabilityEvidence motion{};
     bool ever_localized = false;
 };
 struct Response {
@@ -103,6 +104,7 @@ bool LidarLoc::RunIsolatedAttempt(const CloudPtr& input, std::uint64_t generatio
     request.count = input->size();
     request.odometry = Encode(current_lo_pose_);
     request.ever_localized = evidence_ever_localized_;
+    request.motion = motion_evidence_;
     Response result;
     const auto deadline = Clock::now() + std::chrono::duration<double>(
         std::min(8.0, options_.relocalization_confirmation_max_interval_));
@@ -161,6 +163,8 @@ bool LidarLoc::ServeRelocalization(RelocalizationChannel& channel) {
         current_timestamp_ = request.timestamp;
         lio_health_generation_.store(request.generation);
         evidence_ever_localized_ = request.ever_localized;
+        motion_evidence_ = request.ever_localized && request.motion.stamp == request.timestamp
+                               ? request.motion : ReachabilityEvidence{};
         last_match_stats_ = {};
         worker_has_evidence_ = false;
         Response result;

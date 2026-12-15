@@ -190,6 +190,12 @@ class TiledMap {
      */
     void LoadOnPose(const SE3& pose);
 
+    // 仅限没有并发地图更新的调用方，判断 LoadOnPose 是否会原样复用活动块。
+    bool HasSameLoadGrid(const SE3& pose) const {
+        const Vec2d xy = pose.translation().head<2>();
+        return last_load_grid_set_ && last_load_grid_ == Pos2Grid(xy);
+    }
+
     // /// 载入某个位置附近的点云
     // void LoadOnPose(const SE3& pose, bool wndt = true);
 

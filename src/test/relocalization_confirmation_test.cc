@@ -7,6 +7,8 @@
 #include <sys/wait.h>
 #include "utils/relocalization_channel.h"
 
+static void Require(bool condition, const char* message) { if (!condition) throw std::runtime_error(message); }
+
 namespace lightning::loc {
 class ConfirmationRetrieval final : public GlobalRelocalizer {
  public:
@@ -67,15 +69,54 @@ struct LidarLocRegressionAccess {
         loc.current_timestamp_ = stamp;
         return loc.TryGlobalRelocalization(cloud);
     }
-    static int Serve(const std::string& path, bool probe) {
+    static void CheckWorkerTarget(LidarLoc& loc) {
+        loc.worker_mode_ = true;
+        const SE3 origin, far(SO3(), Vec3d(10000., 0., 0.));
+        Require(loc.PrepareRelocalizationTarget(origin), "initial worker map");
+        const auto first = loc.relocalization_plane_registration_;
+        Require(first && loc.PrepareRelocalizationTarget(origin) &&
+                loc.relocalization_plane_registration_ == first, "same grid reuses immutable target");
+        Require(!loc.PrepareRelocalizationTarget(far) && !loc.relocalization_plane_registration_,
+                "empty target must invalidate old grid");
+        Require(!loc.PrepareRelocalizationTarget(far), "empty grid cannot be cached as success");
+        Require(loc.PrepareRelocalizationTarget(origin) && loc.relocalization_plane_registration_ != first,
+                "return to previous grid rebuilds target");
+        loc.worker_mode_ = false;
+        const auto worker_target = loc.relocalization_plane_registration_;
+        Require(loc.PrepareRelocalizationTarget(origin) && loc.relocalization_plane_registration_ != worker_target,
+                "parent always refreshes tracking targets");
+    }
+    static void MotionRuntime(LidarLoc& loc) {
+        loc.options_.motion_validation_ = true;
+        loc.evidence_ever_localized_ = true;
+    }
+    static int WorkerVotes(const LidarLoc& loc) {
+        // The pending window belongs to the worker. Read its response, not the parent's pending state.
+        return loc.last_match_stats_.relocalization_confirmation_count;
+    }
+    static ReachabilityEvidence MotionFrame(LidarLoc& loc, double stamp) {
+        loc.motion_evidence_ = loc.motion_history_.Snapshot(stamp, loc.evidence_ever_localized_);
+        // Deliberately nonzero lever arm for this synthetic vehicle. At x=0 the
+        // LiDAR alone is reachable, but its corresponding rear axle at x=-3 is not.
+        loc.motion_evidence_.lidar_to_rear = {-3., 0., 0.};
+        return loc.motion_evidence_;
+    }
+    static int Serve(const std::string& path, bool probe, bool motion, bool compete) {
         LidarLoc worker;
-        auto* backend = Prepare(worker, {}, path);
-        if (probe) backend->health_probe = path + "/probe";
         worker.worker_mode_ = true;
+        worker.options_.relocalization_validation_workers_ = 2;
+        auto* backend = Prepare(worker, {}, path);
+        if (worker.relocalization_kdtrees_.size() != 2 ||
+            worker.relocalization_kdtrees_[0].get() == worker.relocalization_kdtrees_[1].get()) return 2;
+        if (probe) backend->health_probe = path + "/probe";
+        // ever_localized is delivered by the real Request below, never forced in this child.
+        worker.options_.motion_validation_ = motion;
+        worker.options_.relocalization_reject_ambiguous_ = compete;
         RelocalizationChannel channel(STDIN_FILENO);
         return worker.ServeRelocalization(channel) ? 0 : 1;
     }
-    static pid_t Start(LidarLoc& loc, const std::string& path, bool probe = false) {
+    static pid_t Start(LidarLoc& loc, const std::string& path, bool probe = false,
+                       bool motion = false, bool compete = true) {
         loc.global_relocalizer_.reset();
         loc.remote_ready_ = true;
         loc.worker_ready_ = false;
@@ -83,7 +124,8 @@ struct LidarLocRegressionAccess {
         loc.worker_started_ = std::chrono::steady_clock::now();
         loc.relocalization_channel_ = std::make_unique<RelocalizationChannel>();
         auto& channel = *loc.relocalization_channel_;
-        if (!channel.Start({"/proc/self/exe", "--test-worker", path, probe ? "probe" : "normal"})) throw std::runtime_error("无法启动重定位测试");
+        const char* mode = motion ? (compete ? "motion" : "motion_single") : (probe ? "probe" : "normal");
+        if (!channel.Start({"/proc/self/exe", "--test-worker", path, mode})) throw std::runtime_error("无法启动重定位测试");
         while (!channel.HasInput() && std::chrono::steady_clock::now() - loc.worker_started_ < std::chrono::seconds(15))
             usleep(1000);
         if (!channel.HasInput()) throw std::runtime_error("子进程未完成准备");
@@ -103,13 +145,15 @@ struct LidarLocRegressionAccess {
 };
 }
 
-static void Require(bool condition, const char* message) { if (!condition) throw std::runtime_error(message); }
+
 
 int main(int argc, char** argv) {
     using namespace lightning;
     using A = loc::LidarLocRegressionAccess;
     if (argc == 4 && std::string(argv[1]) == "--test-worker")
-        return A::Serve(argv[2], std::string(argv[3]) == "probe");
+        return A::Serve(argv[2], std::string(argv[3]) == "probe",
+                        std::string(argv[3]) == "motion" || std::string(argv[3]) == "motion_single",
+                        std::string(argv[3]) != "motion_single");
     const auto folder = std::filesystem::temp_directory_path() / ("relocal_confirmation_" + std::to_string(getpid()));
     try {
         Require(!std::filesystem::exists(folder), "合成目录不能覆盖旧结果");
@@ -126,6 +170,44 @@ int main(int argc, char** argv) {
         pcl::io::savePCDFileBinary((folder/"global.pcd").string(),*map);
         {std::ofstream f(folder/"index.txt");f<<"0 0 0\n0 0 0 "<<(folder/"0.pcd").string()<<"\n# functional points\n";}
         const auto prepare=[&](loc::LidarLoc& x){return A::Prepare(x,map,folder.string());};
+        { loc::LidarLoc x; prepare(x); A::CheckWorkerTarget(x); }
+        // End-to-end parent/worker request. Reuse the same child and the same
+        // three-plane map throughout. Only the wheel evidence changes.
+        for (bool compete : {true, false}) {
+            loc::LidarLoc x;
+            prepare(x);
+            A::MotionRuntime(x);
+            auto& motion = x.MotionHistory();
+            for (int i=0; i<=50; ++i) {
+                const double t = 30. + .02*i;
+                motion.ObserveWheel(t, 1., 20.);
+                if (i%5==0) motion.ObserveTracking(t, t-30., 0., true);
+            }
+            const auto child = A::Start(x, folder.string(), false, true, compete);
+            // Missing right bracket. A real scan must pass ICP and the map gate once.
+            Require(A::MotionFrame(x, 31.4).stamp == 0., "unbracketed query must use P0");
+            Require(!A::Attempt(x, scan, 31.4) && A::Reason(x) == "awaiting_consistent_window" &&
+                    A::WorkerVotes(x) == 1, "worker failed to generate a genuine first vote");
+
+            for (int i=51; i<=76; ++i) motion.ObserveWheel(30. + .02*i, 1., 20.);
+            const auto e = A::MotionFrame(x, 31.5);
+            Require(e.stamp == 31.5 && !loc::MotionReachability::Veto(e, 31.5, 0., 0.) &&
+                    loc::MotionReachability::Veto(e, 31.5, -3., 0.), "fixture must require the rear axle transform");
+            Require(!A::Attempt(x, scan, 31.5) && A::Reason(x) == "motion_conflict" && !A::Released(x),
+                    "a physically unreachable worker result must veto the previous vote");
+
+            // A genuine gap invalidates the constraint. The previous vote must
+            // still be gone, even when ambiguous candidate rejection is disabled.
+            motion.ObserveWheel(31.70, 1., 20.);
+            Require(A::MotionFrame(x, 31.70).stamp == 0., "wheel gap must remove evidence");
+            Require(!A::Attempt(x, scan, 31.70) && A::Reason(x) == "awaiting_consistent_window" &&
+                    A::WorkerVotes(x) == 1, "P0 cannot inherit the vote from before the motion conflict");
+            motion.ObserveWheel(31.72, 1., 20.);
+            Require(A::MotionFrame(x, 31.8).stamp == 0., "no new trusted anchor");
+            Require(A::Attempt(x, scan, 31.8) && A::Reason(x) == "accepted" &&
+                    A::WorkerVotes(x) == 2 && A::Released(x), "two fresh P0 votes must release the worker");
+            Require(waitpid(child, nullptr, WNOHANG) < 0 && errno == ECHILD, "motion worker must be reaped");
+        }
         {
             loc::LidarLoc x;
             prepare(x);

@@ -1212,10 +1212,22 @@ void Localization::ProcessImplementSteering(double stamp_sec, double steering_mv
         lidar_loc_->ImplementInputsBuffer().ObserveSteering(stamp_sec, steering_mv);
 }
 
+void Localization::InvalidateMotionHistory() {
+    std::shared_lock<std::shared_mutex> lock(lifecycle_mutex_);
+    if (lidar_loc_ && lidar_loc_->MotionValidationEnabled()) lidar_loc_->MotionHistory().Reset();
+}
+
+void Localization::SetMotionLever(const Vec3d& primary_position_body) {
+    if (lidar_loc_) lidar_loc_->SetMotionLever(primary_position_body);
+}
+
 void Localization::ProcessWheelSpeed(double timestamp, double longitudinal_speed_mps,
                                      double motor_torque_nm) {
     if (!std::isfinite(timestamp) || timestamp <= 0.0 || !std::isfinite(longitudinal_speed_mps) ||
-        !std::isfinite(motor_torque_nm)) return;
+        !std::isfinite(motor_torque_nm)) {
+        InvalidateMotionHistory();
+        return;
+    }
     if (profiling::CausalTraceEnabled()) {
         profiling::CausalEvent event;
         event.kind = "can_input"; event.source = "callback";
@@ -1226,6 +1238,9 @@ void Localization::ProcessWheelSpeed(double timestamp, double longitudinal_speed
     std::shared_lock<std::shared_mutex> lifecycle_lock(lifecycle_mutex_);
     if (lio_ != nullptr) {
         lio_->ProcessWheelSpeed(timestamp, longitudinal_speed_mps, motor_torque_nm);
+    }
+    if (lidar_loc_ && lidar_loc_->MotionValidationEnabled()) {
+        lidar_loc_->MotionHistory().ObserveWheel(timestamp, longitudinal_speed_mps, motor_torque_nm);
     }
     if (!imu_static_hold_enabled_) return;
     std::lock_guard<std::mutex> lock(static_detector_mutex_);

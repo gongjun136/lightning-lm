@@ -285,6 +285,9 @@ class Localization {
     bool IsMultiLidarEnabled() const;
     /// @brief 返回 LIO 持有的多雷达配置引用；要求 LIO 已创建，且使用期间不重新初始化。
     const MultiLidarConfig& GetMultiLidarConfig() const;
+    /// @brief 启动订阅前设置主雷达在车体坐标系下的位置。
+    void SetMotionLever(const Vec3d& primary_position_body);
+    void InvalidateMotionHistory();
     /// @brief 返回雷达坐标系到初始化车体坐标系的旋转，用于输出坐标转换；要求 LIO 已创建。
     SO3 GetInitialLidarRotation() const;
     /// @brief 返回 IMU 坐标系到初始化车体坐标系的旋转；要求 LIO 已创建。

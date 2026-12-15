@@ -295,12 +295,12 @@ void TiledMap::AddDynamicCloud(CloudPtr cloud) {
 void TiledMap::LoadOnPose(const SE3& pose) {
     // 阶段 1：检查是否跨越网格。
     // [map-tile-same-grid]
-    Vec2d p = pose.translation().head<2>();
-    auto this_grid = Pos2Grid(p);
-    if (last_load_grid_set_ && last_load_grid_ == this_grid) {
+    if (HasSameLoadGrid(pose)) {
         map_updated_ = false;
         return;
     }
+    const Vec2d p = pose.translation().head<2>();
+    const auto this_grid = Pos2Grid(p);
     // [map-tile-same-grid]
 
     // 阶段 2：选择附近地图块。

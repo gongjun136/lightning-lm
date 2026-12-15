@@ -247,6 +247,7 @@ bool LocSystem::Init(const std::string &yaml_path, const std::string &map_path_o
     }
 
     // 阶段 4：建立诊断与 Safety 通道。
+    loc_->SetMotionLever(primary_lidar_position_in_body_);
     const YAML::Node dtc = root["diagnostics"];
     try {
         const auto capture = diagnostics::IncidentRecorder::Options::FromYaml(dtc ? dtc["incident_capture"] : YAML::Node());
@@ -561,6 +562,7 @@ bool LocSystem::Init(const std::string &yaml_path, const std::string &map_path_o
                     sizeof(*message) + bytes.buffer_capacity);
                 SanyWheelSpeedWire sample;
                 if (!DecodeSanyWheelSpeed(bytes.buffer, bytes.buffer_length, sample)) {
+                    if (loc_started_ && loc_) loc_->InvalidateMotionHistory();
                     // 无法解码源时间时仍保留真实回调，避免误诊为订阅静默。
                     {
                         std::lock_guard<std::mutex> lock(input_stats_mutex_);

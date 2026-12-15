@@ -1783,7 +1783,10 @@ def relocalization_acceptance_report(context):
                                     ('candidate', 'confirmations', 'distinct_passed', 'selected', 'truncated',
                                      'fresh_candidates', 'precheck_overlap', 'overlap', 'age_sec', 'confirmation_age_sec',
                                      'attempt_ms', 'refinement_ms', 'budget_deferred',
-                                     'retained_hypotheses', 'pending_confirmations')}))
+                                     'retained_hypotheses', 'pending_confirmations', 'region_exclusions',
+                                     'motion_available', 'motion_rejected', 'unresolved', 'rival', 'sectors',
+                                     'region_wins', 'region_losses', 'regional_margin', 'overlap_gap',
+                                     'regional_excluded', 'unreachable', 'support_mask', 'win_mask', 'lidar_mask')}))
     return dict(records=records[-20:], latest=records[-1] if records else None,
                 retained_counts=dict(Counter(r['reason'] or r['event'] for r in records)),
                 limitation='只统计保留日志。新检索支持不等于外部真值；推进假设不是新检索。暂缓接受不等于跟踪故障。')

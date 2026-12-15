@@ -206,6 +206,13 @@ bool LidarLoc::Init(const std::string& config_path) {
             std::max(1, root["relocalization"]["lost_frame_threshold"].as<int>());
     }
     const YAML::Node relocalization = root["relocalization"];
+    const bool three_lidars = multi && multi["enabled"].as<bool>(false) && multi["adaptive_load"] &&
+        multi["adaptive_load"]["enabled"].as<bool>(false) &&
+        multi["adaptive_load"]["tracking_lidar_count"].as<int>(0) == 3;
+    options_.regional_validation_ = three_lidars && relocalization &&
+        relocalization["regional_validation"].as<bool>(false);
+    options_.motion_validation_ = three_lidars && relocalization &&
+        relocalization["motion_validation"].as<bool>(false);
     seen_integration_reset_ = 0;
     options_.reacquire_after_lio_reset_ = relocalization &&
         relocalization["reacquire_after_lio_reset"].as<bool>(false);
@@ -472,6 +479,8 @@ bool LidarLoc::Init(const std::string& config_path) {
 
     LOG(INFO) << "event=LOC_MAP_CONSISTENCY_CONFIG 地图一致性检查配置"
               << " fresh_retrieval_confirmation_required=1"
+              << " regional_validation=" << options_.regional_validation_
+              << " motion_validation=" << options_.motion_validation_
               << " reject_ambiguous=" << options_.relocalization_reject_ambiguous_
               << " max_refinement_candidates=" << options_.relocalization_max_refinement_candidates_
               << " refinement_time_budget_ms=" << options_.relocalization_refinement_time_budget_ms_
@@ -528,15 +537,23 @@ bool LidarLoc::Init(const std::string& config_path) {
     }
     map_ = std::make_shared<TiledMap>(options_.map_option_);
     if (!map_->LoadMapIndex()) return false;
-    if (options_.enable_relocalization_map_consistency_ && !BuildRelocalizationMapCache()) {
-        return false;
+    std::future<bool> worker_validation;
+    if (options_.enable_relocalization_map_consistency_) {
+        if (worker_mode_) {
+            // 全局点云索引和检索库各自只读地图文件，完成两项初始化才通知父进程。
+            worker_validation = std::async(std::launch::async | std::launch::deferred,
+                                            [this] { return BuildRelocalizationMapCache(); });
+        } else if (!BuildRelocalizationMapCache()) {
+            return false;
+        }
     }
 
     auto fps = map_->GetAllFP();
     if (!fps.empty()) {
         map_->LoadOnPose(fps.front().pose_);
-        // 更新一次地图，保证有初始数据
-        UpdateGlobalMap();
+        // 加载首块地图以保留分块滞回。独立平面精配进程在实际候选到达后再建目标。
+        if (!worker_mode_ || options_.relocalization_refinement_backend_ != "plane_icp")
+            UpdateGlobalMap();
     }
 
     // 阶段 6：初始化全局重定位后端。
@@ -562,6 +579,7 @@ bool LidarLoc::Init(const std::string& config_path) {
                      << " 重定位不可用，继续启用 NDT 定位";
     }
 
+    if (worker_validation.valid() && !worker_validation.get()) return false;
     if (worker_mode_) return global_relocalizer_->IsReady();
     if (threading::DualCoreTracking()) {
         // 保留启动时的数据库和坐标系检查，但不在常驻进程中保留检索线程池。
@@ -659,15 +677,16 @@ ImplementEchoFrame LidarLoc::CaptureImplementFrame(const LaserMapping& lio, cons
     ImplementEchoFrame f;
     f.scan_interval = lo::lidar_time_interval;
     f.integration_reset_generation = lio.GetIntegrationResetGeneration();
-    if (!implement_filter_.Enabled()) return f;
+    // This transform is valid only after LIO initialization. Bind it to this scan.
+    f.body_rotation = lio.GetInitialLidarRotation().matrix().cast<float>();
     f.stamp = state.timestamp_;
-    if (ImplementAnglesEnabled()) f.inputs = implement_inputs_.At(f.stamp);
     f.health_generation = lio_health_generation_.load();
     f.healthy = state.pose_is_ok_ && state.lidar_odom_reliable_ && lio.IsTrackingHealthy() &&
                 std::abs(f.stamp - lio.GetLastFrameEndTime()) < 1e-4;
+    if (!implement_filter_.Enabled()) return f;
+    if (ImplementAnglesEnabled()) f.inputs = implement_inputs_.At(f.stamp);
     const SE3 imu_from_lidar(Quatd(lio.GetLidarToImuRotation()).normalized(), lio.GetLidarToImuTranslation());
     f.lo_pose = (state.GetPose() * imu_from_lidar).matrix();
-    f.body_rotation = lio.GetInitialLidarRotation().matrix().cast<float>();
     return f;
 }
 
@@ -1054,11 +1073,20 @@ bool LidarLoc::BuildRelocalizationMapCache() {
     }
 
     std::vector<std::unique_ptr<pcl::KdTreeFLANN<PointType>>> kdtrees;
-    kdtrees.reserve(static_cast<std::size_t>(options_.relocalization_validation_workers_));
-    for (int worker = 0; worker < options_.relocalization_validation_workers_; ++worker) {
-        auto kdtree = std::make_unique<pcl::KdTreeFLANN<PointType>>();
-        kdtree->setInputCloud(static_map);
-        kdtrees.push_back(std::move(kdtree));
+    const int count = options_.relocalization_validation_workers_;
+    kdtrees.reserve(static_cast<std::size_t>(count));
+    const auto build = [&static_map] {
+        auto tree = std::make_unique<pcl::KdTreeFLANN<PointType>>();
+        tree->setInputCloud(static_map);
+        return tree;
+    };
+    // 仅独立重定位进程并行建树，索引互不共享。父进程仍使用原来的串行初始化。
+    if (worker_mode_ && count == 2) {
+        auto second = std::async(std::launch::async | std::launch::deferred, build);
+        kdtrees.push_back(build());
+        kdtrees.push_back(second.get());
+    } else {
+        for (int i = 0; i < count; ++i) kdtrees.push_back(build());
     }
 
     relocalization_static_map_ = std::move(static_map);
@@ -1134,6 +1162,7 @@ bool LidarLoc::CommitRelocalization(const SE3& refined_pose, double refinement_s
     loc_inited_ = true;
     current_abs_pose_ = refined_pose;
     last_abs_pose_ = refined_pose;
+    motion_history_.Reset();
     // [loc-confirmation-commit]
     last_abs_pose_set_ = true;
     current_score_ = refinement_score;
@@ -1426,6 +1455,8 @@ bool LidarLoc::TryGlobalRelocalization(const CloudPtr& input) {
         MatchStats stats;
         double refinement_score;
         bool fresh;
+        RegionalGeometry::Summary geometry;
+        bool motion_veto = false;
     };
     std::vector<RefinedHypothesis> refined_hypotheses;
     const auto refinement_begin = std::chrono::steady_clock::now();
@@ -1454,8 +1485,7 @@ bool LidarLoc::TryGlobalRelocalization(const CloudPtr& input) {
             continue;
         }
         refinement_indices.push_back(index);
-        map_->LoadOnPose(candidate.T_world_imu);
-        if (!UpdateGlobalMap()) {
+        if (!PrepareRelocalizationTarget(candidate.T_world_imu)) {
             target_missing = true;
             if (historical) untested_history.push_back(index);
             remember_failure(candidate_evidence(candidate,MatchStats{},EvidenceRecorder::Stage::kRefinement,
@@ -1555,7 +1585,10 @@ bool LidarLoc::TryGlobalRelocalization(const CloudPtr& input) {
                          << ", overlap=" << last_match_stats_.map_overlap_ratio;
             continue;
         }
-        if (!ValidateRelocalizationMapConsistency(input, refined_pose)) {
+        RegionalGeometry regional(input->header.stamp);
+        const bool collect_geometry = options_.regional_validation_ && compete &&
+            options_.relocalization_refinement_backend_ == "plane_icp" && order.size() > 1;
+        if (!ValidateRelocalizationMapConsistency(input, refined_pose, collect_geometry ? &regional : nullptr)) {
             auto evidence = candidate_evidence(candidate,last_match_stats_,EvidenceRecorder::Stage::kMapValidation,
                 "refined_map_consistency_rejected",options_.relocalization_map_consistency_max_points_,
                 options_.relocalization_min_overlap_ratio_);
@@ -1578,19 +1611,71 @@ bool LidarLoc::TryGlobalRelocalization(const CloudPtr& input) {
                   << " precheck_overlap=" << prechecks[index].overlap_ratio
                   << " overlap=" << last_match_stats_.map_overlap_ratio
                   << " refinement_score=" << refinement_score;
+        const auto geometry = regional.Summarize();
         auto same = std::find_if(refined_hypotheses.begin(), refined_hypotheses.end(),
             [&](const auto& h) { return same_cluster(h.pose, refined_pose); });
         if (same == refined_hypotheses.end()) {
-            refined_hypotheses.push_back({index, refined_pose, last_match_stats_, refinement_score, index < fresh_candidate_count});
+            refined_hypotheses.push_back({index, refined_pose, last_match_stats_, refinement_score, index < fresh_candidate_count, geometry});
         } else if (index < fresh_candidate_count && (!same->fresh || last_match_stats_.map_overlap_ratio > same->stats.map_overlap_ratio)) {
             // 同簇有真实新检索的精配解时，以该解作为确认依据。
-            *same = {index, refined_pose, last_match_stats_, refinement_score, true};
+            *same = {index, refined_pose, last_match_stats_, refinement_score, true, geometry};
         } else if (!same->fresh && last_match_stats_.map_overlap_ratio > same->stats.map_overlap_ratio) {
-            *same = {index, refined_pose, last_match_stats_, refinement_score, false};
+            *same = {index, refined_pose, last_match_stats_, refinement_score, false, geometry};
         }
     }
 
+    if (options_.motion_validation_ && evidence_ever_localized_ && motion_evidence_.stamp == current_timestamp_) {
+        const auto& lever = motion_evidence_.lidar_to_rear;
+        for (auto& h : refined_hypotheses) {
+            const Vec3d rear = h.pose * Vec3d(lever[0], lever[1], lever[2]);
+            h.motion_veto = MotionReachability::Veto(motion_evidence_, current_timestamp_, rear.x(), rear.y());
+        }
+    }
+    // 不对不同扫描的绝对分数排序。每个空间解都必须在同一批点上独立通过地图检查。
+    auto winner = std::max_element(refined_hypotheses.begin(), refined_hypotheses.end(),
+        [](const auto& a, const auto& b) { return a.stats.map_overlap_ratio < b.stats.map_overlap_ratio; });
+    const bool has_match = winner != refined_hypotheses.end();
+    bool ambiguous = compete && refined_hypotheses.size() > 1;
+    const auto motion_rejected = std::count_if(refined_hypotheses.begin(), refined_hypotheses.end(),
+        [](const auto& h) { return h.motion_veto; });
+    const bool motion_conflict = has_match && winner->motion_veto;
+    int regional_wins = 0;
+    int checked_pairs = 0;
+    if (ambiguous && !motion_conflict && !budget_deferred && !target_missing &&
+        untested_history.empty() && truncated_indices.empty()) {
+        for (const auto& rival : refined_hypotheses) {
+            if (&rival == &*winner) continue;
+            const auto cmp = CompareRegionalGeometry(winner->geometry, rival.geometry);
+            const double gap = winner->stats.map_overlap_ratio - rival.stats.map_overlap_ratio;
+            const bool distributed = cmp.winner == 1 && winner->stats.map_overlap_ratio >= .90 && gap >= .08;
+            const bool surrounded = winner->stats.map_overlap_ratio >= .95 && gap >= .12 &&
+                SurroundedAdvantage(cmp.a_support, cmp.a_lidars, cmp.a_wins, cmp.b_wins, cmp.sectors, cmp.margin);
+            const bool supported = options_.regional_validation_ && (distributed || surrounded) &&
+                winner->refinement_score >= rival.refinement_score;
+            // 轮速只能否决不可达位置。若几何证据反向、地图近似平局或时间不连续，仍然等待。
+            const bool impossible = rival.motion_veto && options_.regional_validation_ &&
+                cmp.winner == 1 && winner->stats.map_overlap_ratio >= .90 && gap >= .02 &&
+                winner->refinement_score >= rival.refinement_score;
+            regional_wins += supported;
+            checked_pairs += supported || impossible;
+            LOG(INFO) << "event=LOC_RELOCALIZATION_COMPARISON 分区复核候选"
+                      << " candidate=" << candidates[winner->index].candidate_id
+                      << " rival=" << candidates[rival.index].candidate_id
+                      << " support_mask=" << cmp.a_support << " win_mask=" << cmp.a_directions
+                      << " lidar_mask=" << cmp.a_lidars
+                      << " sectors=" << cmp.sectors << " region_wins=" << cmp.a_wins
+                      << " region_losses=" << cmp.b_wins << " regional_margin=" << cmp.margin
+                      << " overlap_gap=" << gap << " regional_excluded=" << supported
+                      << " unreachable=" << impossible;
+        }
+        ambiguous = checked_pairs + 1 != static_cast<int>(refined_hypotheses.size());
+    }
+
     LOG(INFO) << "event=LOC_RELOCALIZATION_COMPARISON 重定位候选比较完成 fresh_candidates=" << fresh_candidate_count
+              << " region_exclusions=" << regional_wins
+              << " motion_available=" << (motion_evidence_.stamp > 0 && motion_evidence_.stamp == current_timestamp_)
+              << " motion_rejected=" << motion_rejected
+              << " unresolved=" << ambiguous
               << " selected=" << refinement_indices.size() << " distinct_passed=" << refined_hypotheses.size()
               << " truncated=" << truncated_indices.size() << " budget_deferred=" << budget_deferred
               << " attempt_ms=" << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - attempt_begin).count()
@@ -1613,19 +1698,15 @@ bool LidarLoc::TryGlobalRelocalization(const CloudPtr& input) {
         return defer("lio_health_changed");
     }
     // 竞争历史只提供反证，确认次数只认不同扫描上的唯一新检索。历史推进不续期。
-    const auto winner = std::max_element(refined_hypotheses.begin(), refined_hypotheses.end(),
-        [](const auto& a, const auto& b) { return a.stats.map_overlap_ratio < b.stats.map_overlap_ratio; });
-    const bool has_match = winner != refined_hypotheses.end();
-    const bool ambiguous = compete && refined_hypotheses.size() > 1;
     const bool truncated = (compete && !untested_history.empty()) ||
         std::any_of(truncated_indices.begin(), truncated_indices.end(), [&](auto i) {
             return i < fresh_candidate_count && (!has_match ||
                 (prechecks[i].overlap_ratio >= prechecks[winner->index].overlap_ratio &&
                  !same_cluster(candidates[i].T_world_imu, winner->pose)));
         });
-    if (compete && pending_relocalization_.valid) {
+    if ((compete || motion_conflict) && pending_relocalization_.valid) {
         const SE3 predicted = pending_relocalization_.T_map_odom * current_lo_pose_;
-        if (ambiguous || (has_match && !same_cluster(predicted, winner->pose))) {
+        if (ambiguous || motion_conflict || (has_match && !same_cluster(predicted, winner->pose))) {
             // A → A+B → A 不得跨过歧义凑齐两票。预算用尽前已发现的异簇也能否决旧票。
             pending_relocalization_ = PendingRelocalization{};
         }
@@ -1645,6 +1726,7 @@ bool LidarLoc::TryGlobalRelocalization(const CloudPtr& input) {
         }
         relocalization_hypotheses_.swap(next);
     }
+    if (motion_conflict) return defer("motion_conflict");
     if (ambiguous) return defer("ambiguous");
     if (budget_deferred) return defer("budget_deferred");
     if (target_missing) return defer("refinement_target_unavailable");
@@ -1723,8 +1805,7 @@ bool LidarLoc::TryGlobalRelocalization(const CloudPtr& input) {
         }
 
         // 精配最后一个候选可能加载了别处地图，提交前恢复胜出解的匹配目标。
-        map_->LoadOnPose(refined_pose);
-        if (!UpdateGlobalMap()) return defer("selected_target_unavailable");
+        if (!PrepareRelocalizationTarget(refined_pose)) return defer("selected_target_unavailable");
         if (attempt_health_generation != lio_health_generation_.load() || !lio_confirmation_healthy_.load()) {
             pending_relocalization_ = PendingRelocalization{};
             relocalization_hypotheses_.clear();
@@ -1762,7 +1843,7 @@ bool LidarLoc::TryGlobalRelocalization(const CloudPtr& input) {
 LidarLoc::MapConsistencyResult LidarLoc::EvaluateRelocalizationMapConsistency(
     const CloudPtr& input, const SE3& pose, std::size_t worker_index,
     double min_overlap_ratio, std::size_t maximum_points, diagnostics::OverlapGate overlap_gate,
-    diagnostics::MatchPhase phase) const {
+    diagnostics::MatchPhase phase, RegionalGeometry* geometry) const {
     MapConsistencyResult result;
     result.map_min_gravity_alignment_cos = diagnostics::SelectMinGravityCos(
         phase, options_.relocalization_min_gravity_alignment_cos_, options_.tracking_map_min_gravity_alignment_cos_);
@@ -1789,6 +1870,8 @@ LidarLoc::MapConsistencyResult LidarLoc::EvaluateRelocalizationMapConsistency(
                                        options_.relocalization_nearest_neighbor_distance_;
     std::vector<int> nearest_index(1);
     std::vector<float> nearest_distance_sq(1);
+    Eigen::Matrix3d lo_rotation;
+    if (geometry) lo_rotation = current_lo_pose_.rotationMatrix();
     for (const auto& source : input->points) {
         if (!std::isfinite(source.x) || !std::isfinite(source.y) || !std::isfinite(source.z)) continue;
         if (finite_index++ % stride != 0) continue;
@@ -1820,11 +1903,15 @@ LidarLoc::MapConsistencyResult LidarLoc::EvaluateRelocalizationMapConsistency(
             position.y() <= relocalization_map_max_.y() + search_margin &&
             position.z() >= relocalization_map_min_.z() - search_margin &&
             position.z() <= relocalization_map_max_.z() + search_margin;
-        if (can_have_neighbor &&
+        const bool found = can_have_neighbor &&
             relocalization_kdtrees_[worker_index]->nearestKSearch(
-                transformed, 1, nearest_index, nearest_distance_sq) > 0 &&
-            nearest_distance_sq[0] <= maximum_distance_sq) {
-            ++overlap;
+                transformed, 1, nearest_index, nearest_distance_sq) > 0;
+        if (found && nearest_distance_sq[0] <= maximum_distance_sq) ++overlap;
+        if (geometry) {
+            const Vec3d local = lo_rotation * Vec3d(source.x, source.y, source.z);
+            geometry->Observe(local.x(), local.y(), local.z(), source.lidar_id,
+                              found ? nearest_distance_sq[0] : std::numeric_limits<double>::infinity(),
+                              maximum_distance_sq);
         }
     }
 
@@ -1859,14 +1946,14 @@ void LidarLoc::ApplyMapConsistencyResult(const MapConsistencyResult& result) {
     last_match_stats_.map_min_gravity_alignment_cos = result.map_min_gravity_alignment_cos;
 }
 
-bool LidarLoc::ValidateRelocalizationMapConsistency(const CloudPtr& input, const SE3& pose) {
+bool LidarLoc::ValidateRelocalizationMapConsistency(const CloudPtr& input, const SE3& pose, RegionalGeometry* geometry) {
     if (!options_.enable_relocalization_map_consistency_) return true;
     const MapConsistencyResult result =
         EvaluateRelocalizationMapConsistency(
             input, pose, 0, options_.relocalization_min_overlap_ratio_,
             static_cast<std::size_t>(
                 options_.relocalization_map_consistency_max_points_), diagnostics::OverlapGate::kEnforce,
-            evidence_ever_localized_ ? diagnostics::MatchPhase::kRelocalization : diagnostics::MatchPhase::kInitialization);
+            evidence_ever_localized_ ? diagnostics::MatchPhase::kRelocalization : diagnostics::MatchPhase::kInitialization, geometry);
     ApplyMapConsistencyResult(result);
 
     if (!options_.relocalization_debug_dir_.empty() && input && !input->empty()) {
@@ -2021,6 +2108,16 @@ bool LidarLoc::TryOtherSolution(CloudPtr input, SE3& pose) {
     return false;
 }
 
+bool LidarLoc::PrepareRelocalizationTarget(const SE3& pose) {
+    // 独立平面精配进程没有地图线程或动态写入，只在 LoadOnPose 确认同格时复用。
+    // 跨网格即重建，即使两次加载的块数或静态更新标志相同也不复用。
+    const bool reuse = worker_mode_ && options_.relocalization_refinement_backend_ == "plane_icp" &&
+        map_->HasSameLoadGrid(pose) && relocalization_plane_registration_ &&
+        relocalization_plane_registration_->HasTarget();
+    map_->LoadOnPose(pose);
+    return reuse || UpdateGlobalMap();
+}
+
 bool LidarLoc::UpdateGlobalMap() {
     const bool profiling_enabled = profiling::ComputeProfilingEnabled();
     profiling::Stopwatch outer_profile_timer(profiling_enabled);
@@ -2032,6 +2129,12 @@ bool LidarLoc::UpdateGlobalMap() {
         plane_target_ready = plane_registration->SetTarget(map_->GetAllMap());
         if (!plane_target_ready) {
             LOG(ERROR) << "event=LOC_PLANE_ICP_TARGET_FAILED 无法从已加载的局部地图构建平面 ICP 目标";
+        }
+        // 独立进程只做平面精配，主进程在提交前仍完整重建并检查跟踪目标。
+        if (worker_mode_) {
+            UL lock(match_mutex_);
+            relocalization_plane_registration_ = plane_target_ready ? std::move(plane_registration) : nullptr;
+            return plane_target_ready;
         }
     }
 
@@ -2115,6 +2218,7 @@ void LidarLoc::SetInitialPose(SE3 init_pose) {
     relocalization_channel_.reset();
     overlap_reset_requested_.store(true);
     confirmation_reset_requested_.store(true);
+    motion_history_.Reset();
     loc_inited_ = false;
     if (match_failure_recorder_) match_failure_recorder_->ObserveTracking(false);
     // map_->ClearMap();
@@ -2170,6 +2274,17 @@ void LidarLoc::Align(const CloudPtr& input, const ImplementEchoFrame& echo_frame
     const double interval = echo_frame.scan_interval > 0 ? echo_frame.scan_interval : lo::lidar_time_interval;
     double current_time = math::ToSec(input->header.stamp) + interval;
     current_timestamp_ = current_time;
+    // Match-thread-only local snapshot. The pose is map_from_lidar, wheel speed is at the rear axle.
+    const Vec3d motion_lever = -(echo_frame.body_rotation.cast<double>().transpose() * motion_body_);
+    const bool motion_ready = options_.motion_validation_ && motion_body_valid_ && motion_lever.allFinite() &&
+        echo_frame.healthy && echo_frame.health_generation == lio_health_generation_.load() &&
+        std::abs(echo_frame.stamp - current_time) < .005 &&
+        std::abs(echo_frame.body_rotation.determinant() - 1.f) < .001f;
+    motion_evidence_ = {};
+    if (!loc_inited_ && evidence_ever_localized_ && motion_ready) {
+        motion_evidence_ = motion_history_.Snapshot(current_time, true);
+        motion_evidence_.lidar_to_rear = {motion_lever.x(), motion_lever.y(), motion_lever.z()};
+    }
 
     if (!profiling::ReduceNonessentialOverhead()) {
         LOG(INFO) << "event=LOC_TIMESTAMP 当前定位时间 timestamp=" << std::fixed << std::setprecision(12)
@@ -2670,6 +2785,15 @@ void LidarLoc::Align(const CloudPtr& input, const ImplementEchoFrame& echo_frame
         localization_result_.lidar_loc_smooth_flag_ = false;
     }
 
+    if (options_.motion_validation_ && loc_success && loc_inited_) {
+        const bool trusted = motion_ready && lidar_loc_odom_valid && current_lo_pose_set_ &&
+            lio_confirmation_healthy_.load() && lo_reliable_ && localization_result_.lidar_loc_smooth_flag_ &&
+            last_match_stats_.map_consistency_evaluated && last_match_stats_.map_consistency_passed &&
+            last_match_stats_.map_overlap_ratio >= options_.relocalization_min_overlap_ratio_ &&
+            fitness_score >= options_.min_tracking_confidence_;
+        const Vec3d rear = current_abs_pose_ * motion_lever;
+        motion_history_.ObserveTracking(current_timestamp_, rear.x(), rear.y(), trusted);
+    }
     localization_result_.lidar_loc_odom_reliable_ = lo_reliable_;
     localization_result_.is_parking_ = false;
 
@@ -2809,6 +2933,7 @@ bool LidarLoc::CheckLidarOdomValid(const SE3& current_pose_esti, double& delta_p
         LOG(INFO) << "激光定位计算相对位姿 pose: " << last_abs_pose_.translation().transpose() << " "
                   << current_pose_esti.translation().transpose() << " "
                   << (last_abs_pose_.inverse() * current_pose_esti).translation().transpose();
+        UL lock(lo_pose_mutex_);
         lo_reliable_ = false;
         lo_reliable_cnt_ = 10;
         valid = false;

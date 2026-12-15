@@ -23,6 +23,15 @@ class AcceptanceDiagnosticsTest(unittest.TestCase):
             path.write_text('legacy startup without budget policy\n', encoding='utf-8')
             self.assertNotIn('_lio_point_budget_policy', diagnose.log_rows(path, 1024, [])[1])
 
+    def test_compared_evidence_is_not_acceptance(self):
+        text = ('event=LOC_RELOCALIZATION_COMPARISON 重定位候选比较完成 fresh_candidates=2 '
+                'region_exclusions=1 motion_available=0 motion_rejected=0 unresolved=0')
+        latest = diagnose.relocalization_acceptance_report([dict(text=text)])['latest']
+        self.assertFalse(latest['accepted'])
+        self.assertEqual(latest['values']['region_exclusions'], 1)
+        self.assertEqual(latest['values']['motion_available'], 0)
+        self.assertIsNone(latest['values']['regional_margin'])
+
     def test_ambiguity_is_deferred_not_accepted(self):
         text = ('event=LOC_RELOCALIZATION_DECISION_DEFERRED 重定位接受暂缓 reason=ambiguous '
                 'distinct_passed=2 selected=3 truncated=1 fresh_candidates=5')

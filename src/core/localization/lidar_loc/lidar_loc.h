@@ -21,6 +21,8 @@
 #include "common/timed_pose.h"
 #include "core/localization/global_relocalizer.h"
 #include "core/localization/lidar_loc/implement_echo_filter.h"
+#include "core/localization/lidar_loc/regional_geometry.h"
+#include "core/localization/lidar_loc/motion_reachability.h"
 #include "core/localization/localization_result.h"
 #include "core/localization/point_to_plane_registration.h"
 #include "core/maps/tiled_map.h"
@@ -73,6 +75,8 @@ class LidarLoc {
         bool force_2d_ = true;                         ///< 仅限制跟踪阶段 0.1 平滑后的位姿为二维；不约束首次定位或全局重定位。
         float min_init_confidence_ = 0.1;              ///< 初始化时要求的最小分值
         float min_tracking_confidence_ = 0.1;  ///< 正常跟踪接受匹配结果的最低置信度。
+        bool regional_validation_ = false;
+        bool motion_validation_ = false;
         bool reacquire_after_lio_reset_ = false;  ///< 积分断开后重新确认地图位姿。
         int relocalization_lost_frame_threshold_ = 5;  ///< 全局重定位后端就绪时，触发失锁重定位的连续匹配失败帧数。
         bool init_with_fp_ = true;                     ///< 是否使用功能点进行初始化
@@ -219,6 +223,12 @@ class LidarLoc {
     /// 在生产线程绑定同一帧的 LO、外参与健康代次，匹配线程只读该快照。
     ImplementEchoFrame CaptureImplementFrame(const LaserMapping& lio, const NavState& state);
     bool ImplementAnglesEnabled() const { return implement_filter_.UsesSw956e(); }
+    bool MotionValidationEnabled() const { return options_.motion_validation_; }
+    MotionReachability& MotionHistory() { return motion_history_; }
+    void SetMotionLever(const Vec3d& body) {
+        motion_body_ = body;
+        motion_body_valid_ = body.allFinite();
+    }
     ImplementInputBuffer& ImplementInputsBuffer() { return implement_inputs_; }
 
     /**
@@ -461,7 +471,7 @@ class LidarLoc {
     MapConsistencyResult EvaluateRelocalizationMapConsistency(
         const CloudPtr& input, const SE3& pose, std::size_t worker_index,
         double min_overlap_ratio, std::size_t maximum_points, diagnostics::OverlapGate overlap_gate,
-        diagnostics::MatchPhase phase) const;
+        diagnostics::MatchPhase phase, RegionalGeometry* geometry = nullptr) const;
     /// 将一致性检查结果复制到最近匹配统计。
     void ApplyMapConsistencyResult(const MapConsistencyResult& result);
     /**
@@ -470,7 +480,7 @@ class LidarLoc {
      * @param pose 扫描到地图系的候选变换。
      * @return 禁用检查或检查通过时为 true。
      */
-    bool ValidateRelocalizationMapConsistency(const CloudPtr& input, const SE3& pose);
+    bool ValidateRelocalizationMapConsistency(const CloudPtr& input, const SE3& pose, RegionalGeometry* geometry = nullptr);
     /**
      * @brief 将地图系扫描保存为 PCD，并生成带一致性统计的俯视图。
      * @param static_map 地图系静态地图点云。
@@ -527,6 +537,11 @@ class LidarLoc {
     std::mutex initial_pose_mutex_;  ///< 保护初始位姿设置和相关重定位请求操作。
     bool initial_pose_set_ = false;  ///< 定位是否被手动设置
     SE3 initial_pose_;               ///< 手动设置的初始位姿
+    bool PrepareRelocalizationTarget(const SE3& pose);
+    MotionReachability motion_history_;
+    Vec3d motion_body_ = Vec3d::Zero();  // Set before subscriptions start.
+    bool motion_body_valid_ = false;
+    ReachabilityEvidence motion_evidence_;
     bool loc_inited_ = false;        ///< 定位是否初始化成功
     bool evidence_ever_localized_ = false;  ///< 区分首次启动与运行中的全局重定位取证。
 
@@ -560,7 +575,7 @@ class LidarLoc {
 
     std::deque<TimedPose> lidar_loc_pose_queue_;  ///< 地图定位位姿历史
 
-    bool lo_reliable_ = true;  ///< 当前 LIO 相对运动是否可信。
+    std::atomic<bool> lo_reliable_{true};  ///< 当前 LIO 相对运动是否可信。
     int lo_reliable_cnt_ = 0;  ///< LIO 可靠性判定的累计计数。
 
     SE3 last_abs_pose_;            ///< 上一次绝对定位，绝对定位来自于地图匹配得到的位姿

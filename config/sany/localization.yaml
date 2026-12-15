@@ -428,6 +428,9 @@ relocalization:
   lost_frame_threshold: 5
   # 仅在 LIO 断流重接 IMU 积分后生效，正常排队和单次匹配失败不触发。
   reacquire_after_lio_reset: true
+  # 三雷达重定位。分区复核只排除有独立反证的竞争解，轮速不连续则停用可达范围检查。
+  regional_validation: true
+  motion_validation: true
   query_submap_sizes:
   - 5
   - 10
