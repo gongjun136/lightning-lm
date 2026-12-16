@@ -86,16 +86,22 @@ done
 "$share/scripts/run_sany_lidar_loc.sh" --help > "$root/entry_help"
 "$share/scripts/run_sany_lidar_loc.sh" --diagnose --help > "$root/diagnose_help"
 python3 "$share/scripts/rotate_runs.py" --help > "$root/rotate_help"
-for helper in check_runtime_interfaces verify_localization_affinity; do
-    python3 "$share/scripts/$helper.py" --help >/dev/null
-done
-for msg in lightning/msg/VehiclePose geosun_msgs/msg/Safety diagnostic_monitor_interfaces/msg/NodeHeartbeat livox_ros_driver2/msg/LidarDiagnosticState; do
-    pkg=${msg%%/*}
-    [[ $(ros2 pkg prefix "$pkg") == "$root/install/$pkg" ]] || die "消息包前缀异常 $pkg"
-    ros2 interface show "$msg" > "$root/interface.log"
-    [[ -s "$root/interface.log" ]] || die "接口定义为空 $msg"
-    echo "PASS interface $msg"
-done
+# 交叉镜像的 Python 为 x86_64，rclpy 为 ARM64。容器内只用纯 Python 检查索引，
+# 完整 ROS CLI 和两个现场工具由 WSL 与原生 ARM64 的 verify-arm64-temp.py 各执行一次。
+python3 - <<'PY'
+from pathlib import Path
+from ament_index_python.packages import get_package_prefix
+for msg in ("lightning/msg/VehiclePose", "geosun_msgs/msg/Safety",
+            "diagnostic_monitor_interfaces/msg/NodeHeartbeat", "livox_ros_driver2/msg/LidarDiagnosticState"):
+    pkg = msg.split("/")[0]
+    prefix = Path(get_package_prefix(pkg))
+    if prefix != Path.cwd() / "install" / pkg:
+        raise SystemExit("消息包前缀异常 " + pkg)
+    for ext in (".idl", ".msg"):
+        if not (prefix / "share" / (msg + ext)).read_bytes().strip():
+            raise SystemExit("接口定义为空 " + msg)
+    print("PASS interface index " + msg)
+PY
 grep -qi usage "$root/entry_help" && grep -qi usage "$root/diagnose_help" && grep -qi usage "$root/rotate_help" ||
     die '启动、诊断或轮转入口未输出帮助'
 

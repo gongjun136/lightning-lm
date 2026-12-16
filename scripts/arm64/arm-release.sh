@@ -149,6 +149,8 @@ verify() (
     sha256sum --strict -c runtime-test.sha256
     [[ $(tar xOzf release-arm64.tgz proof/commit) == "$2" ]] || die '产物提交不一致'
     [[ $(tar xOzf release-arm64.tgz proof/docker_image | tail -1) == "$image_id" ]] || die '构建镜像不一致'
+    python3 -I -B "$here/verify-arm64-temp.py" --host-interfaces release-arm64.tgz \
+        "$(sha256sum release-arm64.tgz | cut -d' ' -f1)" "$2" | tee interfaces.log
     [[ $(tar xOzf release-arm64.tgz proof/inputs.sha256 | awk '$2=="runtime-test.sh"{print $1}') == "$(sha256sum runtime-test.sh | cut -d' ' -f1)" ]] ||
         die '验包脚本与构建记录不一致'
     local_docker

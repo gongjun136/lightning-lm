@@ -2,6 +2,7 @@
 """在 ARM64 主域控临时验包。只需本文件、可信发布包和独立核对的两个完整散列值。
 
 python3 -I -B verify-arm64-temp.py ARCHIVE EXPECTED_SHA256 GITHUB_SHA
+python3 -I -B verify-arm64-temp.py --host-interfaces ARCHIVE EXPECTED_SHA256 GITHUB_SHA
 python3 -I -B verify-arm64-temp.py --list-tests
 
 在 /tmp 私有目录解包，检查动态库并执行包内回归测试，退出时清理。
@@ -142,7 +143,8 @@ def verify(root, sha):
         require(SHARE + key in manifest, "缺少安装树运行文件 " + key)
     for interface in INTERFACES:
         package = interface.split("/")[0]
-        require(f"install/{package}/share/{interface}.msg" in manifest, "缺少消息定义 " + interface)
+        for ext in (".msg", ".idl"):
+            require(f"install/{package}/share/{interface}{ext}" in manifest, "缺少消息定义 " + interface + ext)
     arch = json.loads((proof / "architectures.json").read_bytes())
     elf = {}
     for key, expected in manifest.items():
@@ -189,7 +191,7 @@ def check_prefixes(env, install):
             require(install / "lightning_lm" in paths, "AMENT 未加载临时定位包")
 
 
-def run_checks(root, scratch):
+def run_checks(root, scratch, *, host_interfaces=False):
     env = dict(PATH="/usr/bin:/bin", LC_ALL="C.UTF-8", HOME=str(scratch), TMPDIR=str(scratch),
                ROS_HOME=str(scratch / ".ros"), ROS_LOG_DIR=str(scratch / "ros-log"),
                ROS_DOMAIN_ID="203", ROS_LOCALHOST_ONLY="1", GLOG_logtostderr="1",
@@ -202,6 +204,9 @@ def run_checks(root, scratch):
                                    cwd=root, env=env, timeout=30)
     env = dict(pair.split("=", 1) for pair in blob.decode().split("\0") if pair)
     check_prefixes(env, root / "install")
+    for helper in ("check_runtime_interfaces.py", "verify_localization_affinity.py"):
+        subprocess.run(["python3", str(root / SHARE / "scripts" / helper), "--help"],
+                       env=env, cwd=root, timeout=30, check=True, stdout=subprocess.DEVNULL)
     for msg in INTERFACES:
         pkg = msg.split("/")[0]
         prefix = subprocess.check_output(["ros2", "pkg", "prefix", pkg], env=env, cwd=root, text=True, timeout=30)
@@ -209,6 +214,8 @@ def run_checks(root, scratch):
         definition = subprocess.check_output(["ros2", "interface", "show", msg], env=env, cwd=root, timeout=30)
         require(definition.strip(), "消息定义为空 " + msg)
         print("PASS interface " + msg, flush=True)
+    if host_interfaces:
+        return
     lib = root / LIB
     for name in (RMW, *TARGETS, *("tests/" + t for t in TESTS)):
         target = name if name == RMW else str(root / name)
@@ -245,11 +252,14 @@ def main():
     if sys.argv[1:] == ["--list-tests"]:
         print(*TESTS, sep="\n")
         return
-    if len(sys.argv) != 4:
-        sys.exit("用法  python3 -I -B verify-arm64-temp.py ARCHIVE EXPECTED_SHA256 GITHUB_SHA\n"
+    host_interfaces = sys.argv[1:2] == ["--host-interfaces"]
+    args = sys.argv[2:] if host_interfaces else sys.argv[1:]
+    if len(args) != 3:
+        sys.exit("用法  python3 -I -B verify-arm64-temp.py [--host-interfaces] ARCHIVE EXPECTED_SHA256 GITHUB_SHA\n"
                  "清单  python3 -I -B verify-arm64-temp.py --list-tests")
-    archive, digest_expected, commit = sys.argv[1:]
-    require(platform.machine() == "aarch64" and sys.platform == "linux", "需在原生 AArch64 Linux 上运行")
+    archive, digest_expected, commit = args
+    arch = "x86_64" if host_interfaces else "aarch64"
+    require(platform.machine() == arch and sys.platform == "linux", f"需在原生 {arch} Linux 上运行")
     require(re.fullmatch("[a-f0-9]{64}", digest_expected) and re.fullmatch("[a-f0-9]{40}", commit),
             "请输入完整的 64 位发布包 SHA-256 和 40 位 GitHub 提交号")
     import resource
@@ -263,9 +273,9 @@ def main():
         scratch.mkdir()
         unpack(Path(archive), digest_expected, pkg)
         verify(pkg, commit)
-        run_checks(pkg, scratch)
+        run_checks(pkg, scratch, host_interfaces=host_interfaces)
         verify(pkg, commit)
-    print("PASS native package verification, temporary copy removed")
+    print("PASS host interfaces" if host_interfaces else "PASS native package verification, temporary copy removed")
 
 
 if __name__ == "__main__":
