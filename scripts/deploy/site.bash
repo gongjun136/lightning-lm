@@ -9,5 +9,7 @@ export LIGHTNING_LM_RUN_MODE="${LIGHTNING_LM_RUN_MODE:-production}"
 export LIGHTNING_LM_LIO_MATCH_THREADS="${LIGHTNING_LM_LIO_MATCH_THREADS:-2}"
 export LIGHTNING_LM_NDT_THREADS="${LIGHTNING_LM_NDT_THREADS:-2}"
 export SANY_RECORD_BAG="${SANY_RECORD_BAG:-0}"
+# 首迁可选。配置 current_lidar 后自动优先使用独立雷达版本。
+# export SANY_LIDAR_INSTALL_SETUP="$SANY_WS/lightning_lm_ws/install/local_setup.bash"
 # 仅当本车需要覆写发版默认 YAML 时取消下一行注释：
 # export LIGHTNING_LM_CONFIG="${LIGHTNING_LM_CONFIG:-$LIGHTNING_LOC_ROOT/config/loc/localization.yaml}"

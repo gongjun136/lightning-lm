@@ -15,7 +15,11 @@ if [[ -r "$LIGHTNING_LOC_ROOT/config/site.bash" ]]; then
     if [[ -z "$_sany_env_prev_domain" ]]; then
         unset ROS_DOMAIN_ID
     fi
+    _sany_env_prev_flags=$-
+    set -a
     source "$LIGHTNING_LOC_ROOT/config/site.bash"
+    [[ $_sany_env_prev_flags == *a* ]] || set +a
+    unset _sany_env_prev_flags
 fi
 if [[ -n "$_sany_env_prev_domain" ]]; then
     export ROS_DOMAIN_ID="$_sany_env_prev_domain"

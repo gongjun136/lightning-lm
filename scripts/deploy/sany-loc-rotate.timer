@@ -1,0 +1,9 @@
+[Unit]
+Description=每小时核对定位运行目录容量
+
+[Timer]
+OnActiveSec=1h
+OnUnitActiveSec=1h
+
+[Install]
+WantedBy=timers.target

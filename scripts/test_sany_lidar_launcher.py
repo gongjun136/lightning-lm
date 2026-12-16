@@ -27,7 +27,7 @@ class LauncherFailureTest(unittest.TestCase):
     def run_launcher(self, probe_exit, algorithm_exit, fixed_map_transform=None, missing_manifest=False,
                      aligned_map=False, record_bag=False, can=True, tf=False, imu_override=None,
                      run_mode='production', compute_profile=None, legacy_profile=False, dual_core=None, ndt=None,
-                     session_dir=None):
+                     session_dir=None, managed=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "setup.bash").write_text(":\n")
@@ -145,14 +145,28 @@ exit 1
                 env['SANY_IMU_TOPIC'] = imu_override
             if fixed_map_transform is not None:
                 env["SANY_ENABLE_FIXED_MAP_TRANSFORM"] = fixed_map_transform
+            if managed:
+                env['LIGHTNING_LOC_ROOT'] = str(root)
+                env['LIGHTNING_LM_OUT_ROOT'] = str(root / 'runs/loc')
+                expired = root / 'runs/loc/sany_lidar_expired'
+                expired.mkdir(parents=True)
+                os.utime(expired, (1, 1))
+                (root / 'runs/loc/sany_lidar_recent').mkdir()
             # Allow cold Python/NumPy imports and metadata I/O on mounted workspaces.
             result = subprocess.run(
                 ["bash", str(REPO / "scripts/run_sany_lidar_loc.sh"), "test"],
                 env=env, text=True, capture_output=True, timeout=LAUNCH_TIMEOUT)
-            run = root / "runs/test"
+            if managed:
+                self.assertFalse(expired.exists(), result.stderr)
+            run = Path(env['LIGHTNING_LM_OUT_ROOT']) / 'test'
             files = {str(path.relative_to(run)): path.read_text()
                      for path in run.rglob("*") if path.is_file()}
             return result, files
+
+    def test_exit_rotates_managed_history_and_keeps_exit_code(self):
+        result, files = self.run_launcher(0, 17, managed=True)
+        self.assertEqual(result.returncode, 17, result.stderr)
+        self.assertIn("algorithm_exit_code=17", files["run_metadata.txt"])
 
     def test_failed_input_check_is_visible_and_never_launches_algorithm(self):
         result, files = self.run_launcher(7, 0)

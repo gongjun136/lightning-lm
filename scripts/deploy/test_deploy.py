@@ -193,6 +193,52 @@ class DeployTests(unittest.TestCase):
                              text=True, capture_output=True, check=True)
         self.assertEqual(res.stdout.strip(), 'v1|lidar-v1|cgi-v1|42|0')
 
+    def test_plain_site_assignments_reach_child(self):
+        self.env.pop('SANY_MAP_PATH')
+        (self.root / 'config/site.bash').write_text(
+            'SANY_MAP_PATH="/site map"\nLIGHTNING_LM_ORIN_DUAL_CORE=1\nROS_DOMAIN_ID=42\n')
+        env = json.loads(self.invoke(self.ws / 'run_loc.sh').stdout)['env']
+        self.assertEqual(env['SANY_MAP_PATH'], '/site map')
+        self.assertEqual(env['LIGHTNING_LM_ORIN_DUAL_CORE'], '1')
+        self.assertEqual(env['ROS_DOMAIN_ID'], '93')
+
+    def test_lidar_migration_ignores_loc_only_overlay(self):
+        launch = self.ws / 'run_lidar.sh'
+        self.env['LIGHTNING_LM_INSTALL_SETUP'] = str(self.loc / 'install/setup.bash')
+        self.assertIn('SANY_LIDAR_INSTALL_SETUP', self.invoke(launch, ok=False).stderr)
+        legacy = self.ws / 'lightning_lm_ws/install'
+        setup = legacy / 'local_setup.bash'
+        put(setup, ':\n')
+        put(legacy / 'livox_ros_driver2_core/lib/livox_ros_driver2_core/run_lidar_bundle.py', PROBE, True)
+        result = self.invoke(launch, *ARGS)
+        self.assertEqual(json.loads(result.stdout)['env']['LIGHTNING_LM_INSTALL_SETUP'], str(setup))
+        override = self.home / 'driver/setup.bash'
+        put(override, ':\n')
+        result = self.invoke(launch, '--diagnose', SANY_LIDAR_INSTALL_SETUP=str(override))
+        self.assertEqual(json.loads(result.stdout)['env']['LIGHTNING_LM_INSTALL_SETUP'], str(override))
+
+    def test_low_space_preserves_newest_even_with_older_keep(self):
+        kept = self.run_dir('kept', days_old=3, keep=True)
+        older = self.run_dir('older', days_old=2)
+        newest = self.run_dir('newest', days_old=1)
+        with patch.object(rotation.shutil, 'disk_usage') as usage:
+            usage.return_value.free = 99 << 30
+            rotation.rotate(self.runs, count=30, max_bytes=120 << 30, days=14,
+                            warning=300 << 30, emergency=100 << 30)
+        self.assertTrue(kept.exists())
+        self.assertFalse(older.exists())
+        self.assertTrue(newest.exists())
+
+    def test_timer_entry_uses_managed_root_only(self):
+        expired = self.run_dir('old', days_old=21)
+        self.run_dir('new')
+        launch = self.ws / 'run_loc.sh'
+        self.invoke(launch, '--rotate-runs', '--runs-root', str(self.home), ok=False)
+        self.invoke(launch, '--rotate-runs', '--dry-run')
+        self.assertTrue(expired.exists())
+        self.invoke(launch, '--rotate-runs')
+        self.assertFalse(expired.exists())
+
     def test_rotation_protects_locked_and_keep_runs(self):
         locked = self.run_dir('00_locked', days_old=30)
         kept = self.run_dir('01_keep', days_old=30, keep=True)

@@ -54,7 +54,13 @@ def allowed(path):
     if "site-packages" in path.parts or "dist-packages" in path.parts:
         return path.suffix in {".py", ".pth"} or path.name in {"METADATA", "PKG-INFO", "entry_points.txt"}
     if "share" in path.parts:
+        # ros2 interface show 通过 ament 索引读取消息定义，类型支持库不能替代定义文件。
+        if (len(path.parts) == 5 and path.parts[1] == "share" and path.parts[0] == path.parts[2]
+                and path.parts[3] in {"msg", "srv", "action"}):
+            return path.suffix in {".msg", ".idl", ".srv", ".action"}
         if path.parts[:3] == (PACKAGE, "share", PACKAGE):
+            if path.parts[3:] in {("deploy", "sany-loc-rotate.service"), ("deploy", "sany-loc-rotate.timer")}:
+                return True
             if path.name == "release_meta.env":
                 return True
             if len(path.parts) >= 5 and path.parts[3] in {"config", "scripts", "deploy"}:
@@ -215,6 +221,7 @@ def main():
     print("AArch64 ELF", len(elf), "dependencies", len(needed), "missing", missing, flush=True)
     require(not missing, missing)
     metadata = dict(schema=1, component="loc", architecture="aarch64",
+                    image_id=Path("proof/docker_image").read_text().splitlines()[-1],
                     commit=Path("proof/commit").read_text().strip(),
                     source_sha256=Path("proof/source_sha256").read_text().strip(),
                     contract_id=json.loads((SHARE / "scripts/diagnose_contract.json").read_bytes())["contract_id"],

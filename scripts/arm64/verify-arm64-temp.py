@@ -34,6 +34,8 @@ MAIN = BIN + "run_loc_online"
 LIB = "install/lightning_lm/lib/liblightning_lm.libs.so"
 TARGETS = (MAIN, BIN + "check_localization_inputs", BIN + "export_map_manifest", LIB)
 RMW = "/opt/ros/humble/lib/librmw_fastrtps_cpp.so"
+INTERFACES = ("lightning/msg/VehiclePose", "geosun_msgs/msg/Safety",
+              "diagnostic_monitor_interfaces/msg/NodeHeartbeat", "livox_ros_driver2/msg/LidarDiagnosticState")
 SYSTEM_OPENSSL = ("libcrypto.so.3", "libssl.so.3")
 SYSTEM_LIB_DIRS = {Path("/lib/aarch64-linux-gnu"), Path("/usr/lib/aarch64-linux-gnu")}
 FORBIDDEN = {".git", "src", "build", "__pycache__", "include", "cmake", "pkgconfig"}
@@ -128,14 +130,19 @@ def verify(root, sha):
             "包内测试程序与清单不符")
     meta = json.loads((root / "manifest.json").read_bytes())
     require(meta == dict(schema=1, component="loc", architecture="aarch64", commit=sha,
+                         image_id=IMAGE_ID,
                          source_sha256=(proof / "source_sha256").read_text().strip(),
                          contract_id=contract, runtime_tests=list(TESTS)), "版本清单与构建证明不符")
     for key in ("config/sany/localization.yaml", "scripts/diagnose_localization.sh",
                 "scripts/run_sany_lidar_loc.sh", "scripts/run_sany_ins_only.sh",
                 "scripts/rotate_runs.py", "deploy/run_loc.sh", "deploy/run_lidar.sh",
                 "deploy/switch_release.sh", "deploy/env.bash", "deploy/site.bash",
-                "release_meta.env"):
+                "scripts/check_runtime_interfaces.py", "scripts/verify_localization_affinity.py",
+                "deploy/sany-loc-rotate.service", "deploy/sany-loc-rotate.timer", "release_meta.env"):
         require(SHARE + key in manifest, "缺少安装树运行文件 " + key)
+    for interface in INTERFACES:
+        package = interface.split("/")[0]
+        require(f"install/{package}/share/{interface}.msg" in manifest, "缺少消息定义 " + interface)
     arch = json.loads((proof / "architectures.json").read_bytes())
     elf = {}
     for key, expected in manifest.items():
@@ -195,6 +202,13 @@ def run_checks(root, scratch):
                                    cwd=root, env=env, timeout=30)
     env = dict(pair.split("=", 1) for pair in blob.decode().split("\0") if pair)
     check_prefixes(env, root / "install")
+    for msg in INTERFACES:
+        pkg = msg.split("/")[0]
+        prefix = subprocess.check_output(["ros2", "pkg", "prefix", pkg], env=env, cwd=root, text=True, timeout=30)
+        require(Path(prefix.strip()) == root / "install" / pkg, "消息包前缀异常 " + pkg)
+        definition = subprocess.check_output(["ros2", "interface", "show", msg], env=env, cwd=root, timeout=30)
+        require(definition.strip(), "消息定义为空 " + msg)
+        print("PASS interface " + msg, flush=True)
     lib = root / LIB
     for name in (RMW, *TARGETS, *("tests/" + t for t in TESTS)):
         target = name if name == RMW else str(root / name)

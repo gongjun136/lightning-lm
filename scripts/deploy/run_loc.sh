@@ -27,7 +27,9 @@ readonly LIGHTNING_LOC_ROOT
 
 site="$LIGHTNING_LOC_ROOT/config/site.bash"
 [[ -r $site ]] || die "找不到站点配置 $site"
+set -a
 source "$site"
+set +a
 if ((${#overrides[@]})); then export "${overrides[@]}"; fi
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-42}" PYTHONDONTWRITEBYTECODE=1
 unset AMENT_PREFIX_PATH COLCON_PREFIX_PATH LD_LIBRARY_PATH CMAKE_PREFIX_PATH PYTHONPATH
@@ -59,6 +61,11 @@ if [[ ${1:-} == --diagnose ]]; then
     shift
     exec "$share_dir/scripts/diagnose_localization.sh" "$@"
 fi
+if [[ ${1:-} == --rotate-runs ]]; then
+    shift
+    [[ $# == 0 || ( $# == 1 && $1 == --dry-run ) ]] || die '用法：--rotate-runs [--dry-run]'
+    exec python3 "$share_dir/scripts/rotate_runs.py" "$@"
+fi
 
 case "${LOCALIZATION_MODE:-lidar}" in
     lidar) entry=run_sany_lidar_loc.sh ;;
@@ -74,7 +81,7 @@ esac
 [[ -r $LIGHTNING_LM_INSTALL_SETUP && -x $share_dir/scripts/$entry ]] ||
     die "定位版本缺少安装树或启动脚本 $ACTIVE_LOC"
 
-if [[ ${1:-} != --help && ${1:-} != -h && -f $share_dir/scripts/rotate_runs.py ]]; then
+if [[ ${1:-} != --help && ${1:-} != -h ]]; then
     python3 "$share_dir/scripts/rotate_runs.py" --before-launch
 fi
 exec "$share_dir/scripts/$entry" "$@"

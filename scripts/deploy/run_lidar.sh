@@ -25,7 +25,9 @@ readonly LIGHTNING_LOC_ROOT
 
 site="$LIGHTNING_LOC_ROOT/config/site.bash"
 if [[ -r $site ]]; then
+    set -a
     source "$site"
+    set +a
     if ((${#overrides[@]})); then export "${overrides[@]}"; fi
 fi
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-42}" PYTHONDONTWRITEBYTECODE=1
@@ -40,8 +42,18 @@ if [[ -L $LIGHTNING_LOC_ROOT/current_lidar || -e $LIGHTNING_LOC_ROOT/current_lid
     [[ -d $ACTIVE_LIDAR ]] || die "雷达版本目录不存在 $ACTIVE_LIDAR"
     export LIGHTNING_LM_INSTALL_SETUP="$ACTIVE_LIDAR/install/setup.bash"
 else
-    [[ -n ${LIGHTNING_LM_INSTALL_SETUP:-} ]] || die '缺少 current_lidar 和兼容安装环境'
-    LIGHTNING_LM_INSTALL_SETUP=$(readlink -f -- "$LIGHTNING_LM_INSTALL_SETUP")
+    # 迁移时 workspace.bash 可能已指向纯定位安装树，不能将其当作雷达版本。
+    compatibility_setup="${SANY_LIDAR_INSTALL_SETUP:-}"
+    if [[ -z $compatibility_setup ]]; then
+        for candidate in "${LIGHTNING_LM_INSTALL_SETUP:-}" "$SANY_WS/lightning_lm_ws/install/local_setup.bash" \
+                         "$SANY_WS/lightning_lm_ws/install/setup.bash"; do
+            [[ -r $candidate && -x ${candidate%/*}/livox_ros_driver2_core/lib/livox_ros_driver2_core/run_lidar_bundle.py ]] || continue
+            compatibility_setup=$candidate
+            break
+        done
+    fi
+    [[ $compatibility_setup == /* && -f $compatibility_setup ]] || die '缺少 current_lidar，请配置有效的 SANY_LIDAR_INSTALL_SETUP'
+    LIGHTNING_LM_INSTALL_SETUP=$(readlink -f -- "$compatibility_setup")
     export LIGHTNING_LM_INSTALL_SETUP
 fi
 exec {deploy_fd}>&-

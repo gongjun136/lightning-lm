@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "contract_id": "88eb5625e0262699e210e69b9a1eb3077e1ab3597bc17c5e284790430b2c6671",
+  "contract_id": "647dcf903bc1e74d506dddb46dc5054c8d43ce0c00b90c294d840adbd8f66032",
   "reviewed_sources": {
     "src/app/run_loc_online.cc": "a50c6df8742a3bcc04870c0f780dabee36c2a2c7b3d6166925b20620f04ce947",
     "src/utils/compute_budget.cc": "32532e2215ba7975619834558daa32c1fe1bfbd5fae5856cb63dcc5f992eb782",
@@ -62,7 +62,7 @@
     "scripts/match_failure_birdseye.py": "d17e72ccd5f02f5d93598d1a528e9379b7c8a5ed32f1e4a18edc57a6c3adf59f",
     "scripts/localization_log_events.py": "a34d3024b25caca0e0bb8b0fcb8261fcbe208082cf494f05b742d045f7a6ec44",
     "scripts/analyze_localization_health_log.py": "92a12e1e3046483ba03bbadf316ed05b79f723e90d59a06cea4f316ea8f4656f",
-    "scripts/run_sany_lidar_loc.sh": "5930a4a4c1851fa5100115a33b51474e0e4ca65e59ce656d06932cb5a5ec3f73",
+    "scripts/run_sany_lidar_loc.sh": "0f06a609a4d80eec510ef28c063eda073f036f9b8886f3529aceb238ee5f6ed6",
     "config/sany/orin_cpu_roles.bash": "6803d144d4a597bb4896bd144f57a9dfc2eeb88f107c40bf704550ae4416451b",
     "src/core/system/imu_qos.h": "7918a140aea0f09969138df5a6e5847b9ab8c4d920de32f381fe91cc7693450b",
     "src/core/system/loc_system.cc": "4609f14d5ba1abf9f8c2cf18fb96162d5c00a0c05d9e5df5605ee67d66f0e934",

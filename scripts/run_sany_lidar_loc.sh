@@ -352,6 +352,14 @@ exec {run_fd}>"$run_dir/.run.lock"
 flock -x "$run_fd"
 printf '%s\n' "$$" >&"$run_fd"
 exec {runs_fd}<&-
+finish_run() {
+  if declare -F stop_children >/dev/null; then stop_children; fi
+  # 保持本次运行锁直到轮转结束，避免与定时轮转交错删除退出中的目录。
+  if [[ -n ${LIGHTNING_LOC_ROOT:-} && $out_root == "$LIGHTNING_LOC_ROOT/runs/loc" ]]; then
+    python3 "$script_dir/rotate_runs.py" || echo '警告：退出时历史目录轮转失败，已保留运行结果。' >&2
+  fi
+}
+trap finish_run EXIT
 mkdir -p "${run_dir}/logs" "${run_dir}/snapshots" "${run_dir}/results"
 unset LIGHTNING_LM_COMPUTE_PROFILE_PATH
 if [[ "${compute_profile}" == "1" ]]; then
@@ -626,7 +634,6 @@ stop_children() {
 }
 # [sany-lidar-register-cleanup]
 trap 'stop_children; exit 130' INT TERM
-trap stop_children EXIT
 # [sany-lidar-register-cleanup]
 
 if [[ "${record_bag}" == "1" ]]; then
@@ -803,7 +810,6 @@ echo "algorithm_exit_code=${algorithm_status}" >>"${run_dir}/run_metadata.txt"
 echo "finished_at=$(date --iso-8601=ns)" >>"${run_dir}/run_metadata.txt"
 finalize_compute_profile
 stop_children
-trap - EXIT
 echo "${run_mode^} run artifacts saved to ${run_dir}"
 exit "${algorithm_status}"
 # [sany-lidar-finish-run]

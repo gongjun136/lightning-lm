@@ -122,9 +122,13 @@ def rotate(root, *, count, max_bytes, days, warning, emergency, dry_run=False, b
             level = '紧急告警' if free < emergency else '告警'
             print(f'{level}：定位磁盘仅剩 {free / GIB:.1f} GiB，优先清理旧运行。', file=sys.stderr)
         cutoff = time.time() - days * 86400
+        newest = max(runs)[1] if runs else None
         for mtime, path, info, size, protected in sorted(runs):
+            # 受保护的旧目录不能代替最近一次运行。水位触发时明确按路径保护最新目录。
+            if free < warning and path == newest:
+                continue
             if protected or not (remaining + int(before) > count or total > max_bytes or
-                                 mtime < cutoff or (free < warning and remaining > 1)):
+                                 mtime < cutoff or free < warning):
                 continue
             if remove_if_idle(path, info, dry_run):
                 remaining -= 1

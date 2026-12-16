@@ -80,12 +80,19 @@ class ReleaseTests(unittest.TestCase):
             with patch.dict(os.environ, BUILD_ROOT=tmp):
                 allowed = runpy.run_path(str(HERE / "elf.py"))["allowed"]
         share = Path("lightning_lm/share/lightning_lm")
+        for interface in verify["INTERFACES"]:
+            pkg = interface.split('/')[0]
+            for suffix in ('.msg', '.idl'):
+                self.assertTrue(allowed(Path(pkg, 'share', interface + suffix)))
+                self.assertFalse(allowed(Path(pkg, 'share', 'other', 'msg', 'Private' + suffix)))
         for rel in (share / "config/sany/localization.yaml",
                     share / "scripts/run_sany_lidar_loc.sh",
                     share / "scripts/diagnose_contract.json",
                     share / "scripts/rotate_runs.py",
                     share / "deploy/run_loc.sh",
                     share / "deploy/env.bash",
+                    share / "deploy/sany-loc-rotate.timer",
+                    share / "deploy/sany-loc-rotate.service",
                     share / "release_meta.env"):
             with self.subTest(rel=rel):
                 self.assertTrue(allowed(rel))

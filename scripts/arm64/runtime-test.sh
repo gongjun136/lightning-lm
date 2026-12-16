@@ -28,6 +28,7 @@ if {p.name for p in root.iterdir()} != {'install', 'tests', 'proof', 'SHA256SUMS
     raise SystemExit("发布包顶层目录不符合要求")
 meta = json.loads(Path('manifest.json').read_bytes())
 if meta != dict(schema=1, component="loc", architecture="aarch64",
+                image_id=Path('proof/docker_image').read_text().splitlines()[-1],
                 commit=Path('proof/commit').read_text().strip(),
                 source_sha256=Path('proof/source_sha256').read_text().strip(),
                 contract_id=json.loads(Path('install/lightning_lm/share/lightning_lm/scripts/diagnose_contract.json').read_bytes())['contract_id'],
@@ -79,12 +80,22 @@ fi
 share="$root/install/lightning_lm/share/lightning_lm"
 export LIGHTNING_LM_REPO_DIR="$share" LIGHTNING_LM_BUILD_WS="$root"
 export LIGHTNING_LM_INSTALL_SETUP="$root/install/setup.bash"
-for entry in run_sany_lidar_loc.sh run_sany_ins_only.sh diagnose_localization.sh rotate_runs.py; do
+for entry in run_sany_lidar_loc.sh run_sany_ins_only.sh diagnose_localization.sh rotate_runs.py check_runtime_interfaces.py verify_localization_affinity.py; do
     [[ -x $share/scripts/$entry ]] || die "缺少可执行运行入口 $entry"
 done
 "$share/scripts/run_sany_lidar_loc.sh" --help > "$root/entry_help"
 "$share/scripts/run_sany_lidar_loc.sh" --diagnose --help > "$root/diagnose_help"
 python3 "$share/scripts/rotate_runs.py" --help > "$root/rotate_help"
+for helper in check_runtime_interfaces verify_localization_affinity; do
+    python3 "$share/scripts/$helper.py" --help >/dev/null
+done
+for msg in lightning/msg/VehiclePose geosun_msgs/msg/Safety diagnostic_monitor_interfaces/msg/NodeHeartbeat livox_ros_driver2/msg/LidarDiagnosticState; do
+    pkg=${msg%%/*}
+    [[ $(ros2 pkg prefix "$pkg") == "$root/install/$pkg" ]] || die "消息包前缀异常 $pkg"
+    ros2 interface show "$msg" > "$root/interface.log"
+    [[ -s "$root/interface.log" ]] || die "接口定义为空 $msg"
+    echo "PASS interface $msg"
+done
 grep -qi usage "$root/entry_help" && grep -qi usage "$root/diagnose_help" && grep -qi usage "$root/rotate_help" ||
     die '启动、诊断或轮转入口未输出帮助'
 

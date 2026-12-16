@@ -53,6 +53,8 @@ install(PROGRAMS
         scripts/diagnose_localization.py
         scripts/match_failure_birdseye.py
         scripts/compute_profile_report.py
+        scripts/check_runtime_interfaces.py
+        scripts/verify_localization_affinity.py
         scripts/rotate_runs.py
         DESTINATION share/${PROJECT_NAME}/scripts)
 install(FILES
@@ -76,6 +78,8 @@ install(PROGRAMS
 install(FILES
         scripts/deploy/env.bash
         scripts/deploy/site.bash
+        scripts/deploy/sany-loc-rotate.service
+        scripts/deploy/sany-loc-rotate.timer
         DESTINATION share/${PROJECT_NAME}/deploy)
 
 # Keep the offline analyzer synchronized with the actual Safety producer. This
