@@ -87,6 +87,7 @@ def make_plan(config, prefix, extras, mode='basic', require_wheel=False):
     reference += [prefix + '/time', prefix + '/driver_status']
     wheel = config.get('system', {}).get('wheel_speed_topic') or '/SpeThrCAN4_topic'
     optional = auxiliary + reference + [prefix + '/' + suffix for suffix in RAW_SUFFIXES] + [wheel]
+    optional += [prefix + '/navigation_epoch', prefix + '/time_sync_status']
     required = sorted(set(inputs + extras + (reference if mode == 'reference' else []) +
                           ([wheel] if require_wheel else [])))
     exact = sorted(set(required + optional + EVIDENCE))

@@ -2,11 +2,11 @@ repositories:
   common_msgs:
     type: git
     url: git@github.com:gongjun136/common_msgs.git
-    version: c0951bcf1c14d16afc2de499983cc1a6d9224c24
+    version: de2b3d97e1e54d0b73deeeb629b5ff99697b915d
   cgi430_driver:
     type: git
     url: git@github.com:gongjun136/cgi430_driver.git
-    version: 6bdedcaf317aca7d0f74119005871dc8a4989271
+    version: 74e658abd4b1edae9d51073ef8bd9f1ca852b700
   livox_ros_driver2:
     type: git
     url: git@github.com:gongjun136/livox_ros_driver2.git

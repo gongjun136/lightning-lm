@@ -108,7 +108,8 @@ class CaptureTest(unittest.TestCase):
                       '/reference/time', '/reference/driver_status']:
             self.assertIn(topic, p['required_topics'])
         for topic in ['/imu1', '/wheel', '/reference/imu/acceleration_raw', '/reference/imu/angular_rate_raw',
-                      '/reference/vehicle/acceleration', '/reference/vehicle/angular_rate']:
+                      '/reference/vehicle/acceleration', '/reference/vehicle/angular_rate',
+                      '/reference/navigation_epoch', '/reference/time_sync_status']:
             self.assertIn(topic, p['optional_input_topics'])
             self.assertNotIn(topic, p['required_topics'])
         matcher = capture.re.compile(p['topic_regex'])
