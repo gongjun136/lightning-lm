@@ -21,7 +21,7 @@ MODULES = {
     "drivers/Livox-SDK": ("Livox-SDK2", "livox_sdk2", ()),
     "drivers/Livox": ("livox_ros_driver2", "livox_ros_driver2_core", ("run_lidar.sh",)),
     "drivers/cgi430": ("cgi430_driver", "cgi430_driver", ("run_cgi430.sh", "run_all.sh")),
-    LOC: ("lightning-lm", "lightning_lm", ("run_loc.sh", "run_all.sh", "diagnose_loc.sh")),
+    LOC: ("lightning-lm", "lightning_lm", ("run_loc.sh", "run_all.sh", "diagnose_loc.sh", "setup_orin_cpu.sh")),
 }
 HOOKS = (".colcon_install_layout", "_local_setup_util_sh.py", "local_setup.bash", "local_setup.sh")
 REQUIRED_MSG = {"livox_ros_driver2", "diagnostic_monitor_interfaces", "geosun_msgs", "cgi430_interfaces"}
@@ -198,6 +198,12 @@ def build(install, loc, output, workspace):
                         runtime_tree(loc, lib, dest)
             for name in entries:
                 copy_file(install / package / "bin" / name, dest / "bin" / name, install / package)
+            if module == LOC:
+                setup = dest / package / "bin/setup_orin_cpu.sh"
+                helper = dest / package / "share/lightning_lm/scripts/configure_orin_localization_isolation.py"
+                require(setup.is_file() and helper.is_file(), "缺少定位 CPU 初始化入口或脚本")
+                require(setup.read_bytes() == (dest / "bin/setup_orin_cpu.sh").read_bytes(),
+                        "定位 CPU 初始化入口与验包版本不一致")
             elf = set()
             for path in sorted(dest.rglob("*")):
                 if not path.is_file():

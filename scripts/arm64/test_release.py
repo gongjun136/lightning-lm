@@ -65,6 +65,7 @@ class ReleaseTests(unittest.TestCase):
         for path, kind, mode in (("install", tarfile.DIRTYPE, 0o755),
                                  (share + "scripts/run_sany_ins_only.sh", tarfile.REGTYPE, 0o755),
                                  ("install/lightning_lm/bin/run_loc.sh", tarfile.REGTYPE, 0o755),
+                                 ("install/lightning_lm/bin/setup_orin_cpu.sh", tarfile.REGTYPE, 0o755),
                                  ("tests/imu_qos_test", tarfile.REGTYPE, 0o755),
                                  ("manifest.json", tarfile.REGTYPE, 0o644)):
             member = tarfile.TarInfo(path)
@@ -90,6 +91,8 @@ class ReleaseTests(unittest.TestCase):
                     share / "scripts/diagnose_contract.json",
                     share / "scripts/rotate_runs.py",
                     Path("lightning_lm/bin/run_loc.sh"),
+                    Path("lightning_lm/bin/setup_orin_cpu.sh"),
+                    share / "scripts/configure_orin_localization_isolation.py",
                     share / "deploy/env.bash",
                     share / "deploy/sany-loc-rotate.timer",
                     share / "deploy/sany-loc-rotate.service",

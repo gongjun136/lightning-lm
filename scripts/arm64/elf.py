@@ -48,7 +48,7 @@ def allowed(path):
     if path.parts[0] in {"livox_sdk2", "livox_ros_driver2_core", "cgi430_driver"}:
         return False  # 独立交付的驱动从原始 install 分拆
     if path.parts[:2] == (PACKAGE, "bin"):
-        return path.name in {"run_loc.sh", "run_all.sh", "diagnose_loc.sh"}
+        return path.name in {"run_loc.sh", "run_all.sh", "diagnose_loc.sh", "setup_orin_cpu.sh"}
     if SO.search(path.name):
         return "lib" in path.parts or "lib64" in path.parts
     if path.name in REQUIRED_TOOLS and path.parent.name == PACKAGE:

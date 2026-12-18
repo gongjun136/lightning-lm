@@ -138,9 +138,10 @@ def verify(root, sha):
                 "scripts/run_sany_lidar_loc.sh", "scripts/run_sany_ins_only.sh",
                 "scripts/rotate_runs.py", "scripts/wheel_launcher.py", "deploy/env.bash",
                 "scripts/check_runtime_interfaces.py", "scripts/verify_localization_affinity.py",
+                "scripts/configure_orin_localization_isolation.py",
                 "deploy/sany-loc-rotate.service", "deploy/sany-loc-rotate.timer", "release_meta.env"):
         require(SHARE + key in manifest, "缺少安装树运行文件 " + key)
-    for entry in ("run_loc.sh", "run_all.sh", "diagnose_loc.sh"):
+    for entry in ("run_loc.sh", "run_all.sh", "diagnose_loc.sh", "setup_orin_cpu.sh"):
         require("install/lightning_lm/bin/" + entry in manifest, "缺少定位入口 " + entry)
     for interface in INTERFACES:
         package = interface.split("/")[0]
@@ -205,6 +206,9 @@ def run_checks(root, scratch, *, host_interfaces=False):
                                    cwd=root, env=env, timeout=30)
     env = dict(pair.split("=", 1) for pair in blob.decode().split("\0") if pair)
     check_prefixes(env, root / "install")
+    cpu_help = subprocess.check_output([root / "install/lightning_lm/bin/setup_orin_cpu.sh", "--help"],
+                                       env=env, cwd=root, timeout=30)
+    require(cpu_help.strip(), "CPU 初始化入口未输出帮助")
     for helper in ("check_runtime_interfaces.py", "verify_localization_affinity.py"):
         subprocess.run(["python3", str(root / SHARE / "scripts" / helper), "--help"],
                        env=env, cwd=root, timeout=30, check=True, stdout=subprocess.DEVNULL)

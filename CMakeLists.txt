@@ -54,6 +54,7 @@ install(PROGRAMS
         scripts/compute_profile_report.py
         scripts/check_runtime_interfaces.py
         scripts/verify_localization_affinity.py
+        scripts/configure_orin_localization_isolation.py
         scripts/rotate_runs.py
         DESTINATION share/${PROJECT_NAME}/scripts)
 install(FILES
@@ -74,6 +75,7 @@ install(PROGRAMS
         scripts/deploy/run_loc.sh
         scripts/deploy/run_all.sh
         scripts/deploy/diagnose_loc.sh
+        scripts/deploy/setup_orin_cpu.sh
         DESTINATION bin)
 install(FILES
         scripts/deploy/env.bash

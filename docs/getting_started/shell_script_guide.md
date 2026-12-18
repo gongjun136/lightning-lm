@@ -137,13 +137,18 @@ ${SANY_WS}/run.sh：加载路径配置，选择 lidar，固定发布预设
 
 这一阶段还检查地图和输出路径、开关值、线程数以及 CPU 核心限制；开启录包时检查 QoS 和 MCAP。检查失败会提前结束，此时还没有启动定位程序。
 
-本轮 12 核 AGX Orin 可在现场入口调用执行器前 source
-`config/sany/orin_cpu_roles.bash`：进程启动允许 0–11，关键线程使用 10/11，
-后台线程使用 0–9。四个 `LIGHTNING_LM_*_CPUS` 角色变量必须成套设置，
-外层服务的 CPU 限制必须容纳所有角色。该脚本只设置线程策略所需环境，
-内核隔核另由 `scripts/configure_orin_localization_isolation.py --apply` 写入，
-需要管理员权限及整机重启；实际效果用 `scripts/verify_localization_affinity.py`
-核验。完整限制与故障判定边界见 @ref dtc_delivery 。
+首次部署 12 核 Jetson AGX Orin 定位主机时，核对车号、主机角色及 extlinux 的
+默认启动项 `primary`。用 `nvidia` 登录，在维护窗口执行一次：
+
+```bash
+sudo /home/nvidia/wheel_loader/runnable/localization/install/lightning_lm/bin/setup_orin_cpu.sh --apply
+```
+
+脚本按需设置内核隔核、默认 IRQ、用户 Linger 和 CPU 授权，不重启系统或服务。
+退出码 0 表示双核预检已通过。退出码 10 表示等待获准重启，暂停启动定位，
+重启后用同一入口的 `--check` 验收，无需 sudo。其他非零码表示失败。
+日常发布无需重复初始化。运行时 `config/sany/orin_cpu_roles.bash` 配置线程角色，
+默认定位主进程使用 10–11，独立重定位使用 0–9。详见 @ref dtc_delivery 。
 
 @anchor sany_lidar_inputs
 ### 3. 从配置确定必须等待的输入

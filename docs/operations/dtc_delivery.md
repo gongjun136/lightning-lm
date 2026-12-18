@@ -516,12 +516,17 @@ LIO 的 OpenMP 每个工作线程（包括没有分到迭代的线程）在 para
 主线程保留传感器核。`OMP_WAIT_POLICY=PASSIVE` 避免空闲团队持续自旋。
 绑定失败或读回不一致会报错，不能静默视为成功。
 
-`scripts/configure_orin_localization_isolation.py` 默认只预览，
-`--apply` 需要 root，备份 extlinux 配置并仅修改 primary APPEND：
-`isolcpus=domain,managed_irq,10-11 irqaffinity=0-9`；脚本不重启。
+当前双核部署由定位包的 `install/lightning_lm/bin/setup_orin_cpu.sh` 初始化。
+用 `nvidia` 登录主机，默认只预览，首次执行 `sudo ./setup_orin_cpu.sh --apply`。
+脚本在已启用委托的用户服务上按需开启 Linger 和 `AllowedCPUs=0-11`，
+不替换已有 CPU 限制。需要修改内核时，备份 extlinux 配置并仅补充 primary APPEND
+中的 `isolcpus=domain,managed_irq,10-11 irqaffinity=0-9`。脚本不重启。
+退出码 10 表示等待获准重启。重启后用 `./setup_orin_cpu.sh --check` 检查实际
+隔离核、IRQ 掩码和两组临时 cpuset。只有检查结果为 `RESULT=READY` 才能启动定位。
+旧的源码入口 `scripts/configure_orin_localization_isolation.py --apply` 仅处理内核参数。
 现场内核未启用 CONFIG_NO_HZ_FULL，因此不承诺无调度滴答或无中断。
 回滚为恢复脚本输出的备份并重启；上线前还需保存旧启动入口及旧安装前缀。
-重启后运行 `scripts/verify_localization_affinity.py <pid> --require-isolation`，
+定位启动后运行 `scripts/verify_localization_affinity.py <pid> --dual-core --require-isolation`，
 核对 /proc 中每条线程的实际 CPU 掩码及 /sys 中的隔离核。
 该检查不能替代 IRQ 增量、实际运行 CPU、输入/发布延迟和实车负载测试。
 

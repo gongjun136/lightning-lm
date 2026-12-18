@@ -100,10 +100,10 @@ with tempfile.TemporaryDirectory(prefix="stage-", dir=Path.cwd()) as tmp:
     for rel in ("config/sany/orin_cpu_roles.bash", "scripts/run_sany_lidar_loc.sh",
                 "scripts/run_sany_ins_only.sh", "scripts/diagnose_localization.sh",
                 "scripts/deploy/run_loc.sh", "scripts/deploy/run_all.sh",
-                "scripts/deploy/diagnose_loc.sh", "scripts/deploy/env.bash"):
+                "scripts/deploy/diagnose_loc.sh", "scripts/deploy/setup_orin_cpu.sh", "scripts/deploy/env.bash"):
         run("bash", "-n", lm / rel)
     for rel in ("scripts/deploy/wheel_launcher.py", "scripts/arm64/wheel_packages.py", "scripts/resolve_sany_config.py", "scripts/summarize_run_config.py",
-                "scripts/diagnose_localization.py", "scripts/rotate_runs.py"):
+                "scripts/diagnose_localization.py", "scripts/rotate_runs.py", "scripts/configure_orin_localization_isolation.py"):
         file = lm / rel
         compile(file.read_bytes(), str(file), "exec")
     check_tri_profile(lm, ws)

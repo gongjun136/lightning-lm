@@ -73,11 +73,12 @@ python3 "$input/elf.py"
 test -r install/setup.bash
 share=install/lightning_lm/share/lightning_lm
 cmp "$share/config/sany/localization.yaml" "$workspace/src/lightning-lm/config/sany/localization.yaml"
+cmp "$share/scripts/configure_orin_localization_isolation.py" "$workspace/src/lightning-lm/scripts/configure_orin_localization_isolation.py"
 for entry in run_sany_lidar_loc.sh run_sany_ins_only.sh diagnose_localization.sh; do
     bash -n "$share/scripts/$entry"
     chmod 0755 "$share/scripts/$entry"
 done
-for entry in run_loc.sh run_all.sh diagnose_loc.sh; do
+for entry in run_loc.sh run_all.sh diagnose_loc.sh setup_orin_cpu.sh; do
     bash -n "install/lightning_lm/bin/$entry"
     chmod 0755 "install/lightning_lm/bin/$entry"
 done

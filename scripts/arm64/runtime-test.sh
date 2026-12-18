@@ -86,6 +86,8 @@ done
 "$share/scripts/run_sany_lidar_loc.sh" --help > "$root/entry_help"
 "$share/scripts/run_sany_lidar_loc.sh" --diagnose --help > "$root/diagnose_help"
 python3 "$share/scripts/rotate_runs.py" --help > "$root/rotate_help"
+"$root/install/lightning_lm/bin/setup_orin_cpu.sh" --help > "$root/cpu_help"
+[[ -s $root/cpu_help ]] || die 'CPU 初始化入口未输出帮助'
 # 交叉镜像的 Python 为 x86_64，rclpy 为 ARM64。容器内只用纯 Python 检查索引，
 # 完整 ROS CLI 和两个现场工具由 WSL 与原生 ARM64 的 verify-arm64-temp.py 各执行一次。
 python3 - <<'PY'

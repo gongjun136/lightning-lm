@@ -61,6 +61,12 @@ class SplitterTest(unittest.TestCase):
             write(root / pkg / "include/unused.hpp")
         write(self.loc / "lib/libextra.so.1", elf())
         write(self.loc / "lightning_lm/lib/libextra2.so", elf())
+        # 用真实入口配合无副作用的替身，验证分包后两个路径都能找到同一份脚本。
+        wrapper = (Path(__file__).resolve().parents[1] / "deploy/setup_orin_cpu.sh").read_bytes()
+        self.setup = write(self.loc / "lightning_lm/bin/setup_orin_cpu.sh", wrapper)
+        write(self.raw / self.setup.relative_to(self.loc), wrapper)
+        self.helper = write(self.loc / "lightning_lm/share/lightning_lm/scripts/configure_orin_localization_isolation.py",
+                            "print('fixture')\n")
         write(self.loc / "livox_sdk2/lib/liblivox_lidar_sdk_shared.so", elf())
         write(self.raw / "unrelated/lib/something.so", elf(62))
 
@@ -87,11 +93,32 @@ class SplitterTest(unittest.TestCase):
             if path.is_file():
                 self.assertNotIn(os.fsencode(self.ws), path.read_bytes())
         loc = self.out / wheel.LOC / "install"
+        for path in (loc / "bin/setup_orin_cpu.sh", loc / self.setup.relative_to(self.loc)):
+            self.assertEqual(path.read_bytes(), self.setup.read_bytes())
+            self.assertEqual(path.stat().st_mode & 0o777, 0o755)
+            self.assertEqual(subprocess.check_output([path, "--help"], cwd="/", text=True), "fixture\n")
+        self.assertEqual((loc / self.helper.relative_to(self.loc)).read_bytes(), self.helper.read_bytes())
         self.assertTrue((loc / "lib/libextra.so.1").is_file())
         self.assertTrue((loc / "lightning_lm/lib/libextra2.so").is_file())
         subprocess.run(["sha256sum", "--strict", "--quiet", "-c", "SHA256SUMS"], cwd=self.out, check=True)
         with self.assertRaisesRegex(ValueError, "已占用"):
             self.split()
+
+    def test_reject_incomplete_cpu_setup(self):
+        for path in (self.setup, self.helper):
+            with self.subTest(path=path):
+                saved = path.read_bytes()
+                path.unlink()
+                with self.assertRaisesRegex(ValueError, "CPU"):
+                    self.split()
+                self.assertFalse(self.out.exists())
+                path.write_bytes(saved)
+
+    def test_reject_mismatched_cpu_setup(self):
+        self.setup.write_text("#!/bin/bash\nexit 1\n")
+        with self.assertRaisesRegex(ValueError, "CPU.*不一致"):
+            self.split()
+        self.assertFalse(self.out.exists())
 
     def test_reject_non_arm_and_publish_nothing(self):
         write(self.raw / "cgi430_driver/lib/unexpected", elf(62))
