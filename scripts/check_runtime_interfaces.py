@@ -2,33 +2,41 @@
 """Read-only deployed interface/health check; use the production ROS/DDS environment."""
 import argparse
 import json
+import os
 from pathlib import Path
 import time
 from collections import Counter
 import yaml
-import rclpy
-from rclpy.qos import QoSProfile, ReliabilityPolicy
-from rosidl_runtime_py.utilities import get_message
-from rosidl_runtime_py.convert import message_to_ordereddict
 from resolve_sany_config import load, resolve, required_radar_roles
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('--workspace', type=Path, required=True)
+parser.add_argument('--workspace', type=Path, help='Optional development workspace containing src/lightning-lm')
 parser.add_argument('--duration', type=float, default=25)
 parser.add_argument('--require-healthy', action='store_true')
 parser.add_argument('--config', type=Path, help='Effective configuration snapshot from this localization run')
-parser.add_argument('--vehicle-config', type=Path, default=Path('/opt/conf/vehicle_config.yaml'),
+parser.add_argument('--vehicle-config', type=Path, default=os.getenv('SANY_VEHICLE_CONFIG', '/opt/conf/vehicle_config.yaml'),
                     help='Used to resolve the shared template when --config is omitted')
+parser.add_argument('--vehicle-calibration', type=Path,
+                    default=os.getenv('SANY_VEHICLE_CALIBRATION', '/opt/conf/vehicle_calibration.yaml'))
+parser.add_argument('--lidar-count', type=int, choices=(3, 4), default=os.getenv('SANY_LOC_LIDAR_COUNT', '3'))
 args = parser.parse_args()
 if args.duration < 10:
     parser.error('--duration must be at least 10 seconds')
 try:
+    share = args.workspace / 'src/lightning-lm' if args.workspace else Path(__file__).resolve().parents[1]
     config = (load(args.config) if args.config else
-              resolve(args.workspace / 'src/lightning-lm/config/sany/localization.yaml', args.vehicle_config))
+              resolve(share / 'config/sany/localization.yaml', args.vehicle_config,
+                      vehicle_calibration=args.vehicle_calibration, lidar_count=args.lidar_count))
     active_roles = required_radar_roles(config)
     params = config['diagnostics']
 except (ValueError, KeyError, TypeError, OSError, yaml.YAMLError) as error:
     parser.error(str(error))
+
+import rclpy
+from rclpy.qos import QoSProfile, ReliabilityPolicy
+from rosidl_runtime_py.utilities import get_message
+from rosidl_runtime_py.convert import message_to_ordereddict
+
 rclpy.init()
 node = rclpy.create_node('safety_repair_probe')
 topics = {

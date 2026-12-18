@@ -27,7 +27,8 @@ class LauncherFailureTest(unittest.TestCase):
     def run_launcher(self, probe_exit, algorithm_exit, fixed_map_transform=None, missing_manifest=False,
                      aligned_map=False, record_bag=False, can=True, tf=False, imu_override=None,
                      run_mode='production', compute_profile=None, legacy_profile=False, dual_core=None, ndt=None,
-                     session_dir=None, managed=False):
+                     session_dir=None, managed=False, lidar_count=None, map_override=None,
+                     missing_calibration=False, driver_layout=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "setup.bash").write_text(":\n")
@@ -35,6 +36,13 @@ class LauncherFailureTest(unittest.TestCase):
             config['system']['pub_tf'] = tf
             (root / 'base.yaml').write_text(yaml.safe_dump(config))
             (root / "vehicle.yaml").write_text('VIN: "SANLV77EXSH000858"\nLIDAR: "MASTER AND SLAVE"\n')
+            if not missing_calibration:
+                registry = yaml.safe_load((REPO / 'config/sany/calibrations.yaml').read_text())
+                vin = yaml.safe_load((root / "vehicle.yaml").read_text())["VIN"]
+                profile = registry.pop("vehicles")[vin]
+                registry["extrinsics"] = profile.pop("extrinsics")
+                (root / "vehicle_calibration.yaml").write_text(
+                    yaml.safe_dump(dict(profile, VIN=vin, lidar=registry)))
             (root / "map").mkdir()
             (root / "map/index.txt").write_text("test index\n")
             (root / "map/global.pcd").write_text("test geometry\n")
@@ -116,13 +124,18 @@ exit 91
                 "LIGHTNING_LM_COMPUTE_PROFILE_PATH": str(root / 'stale_profile.log'),
                 "LEGACY_PROFILE": '1' if legacy_profile else '0',
                 "SANY_VEHICLE_CONFIG": str(root / "vehicle.yaml"),
-                "SANY_MAP_PATH": str(root / "map"),
+                "SANY_VEHICLE_CALIBRATION": str(root / "vehicle_calibration.yaml"),
+                "SANY_MAP_PATH": str(root / "map") if map_override is None else map_override,
                 "PROBE_EXIT": str(probe_exit),
                 "ALGORITHM_EXIT": str(algorithm_exit),
                 "MAP_MANIFEST_TOOL": str(MANIFEST_TOOL),
                 "SANY_RECORD_BAG": '1' if record_bag else '0',
                 "SANY_ENABLE_CAN_OBSERVATION": '1' if can else '0',
             })
+            if driver_layout is not None:
+                env["SANY_LIDAR_LAYOUT"] = driver_layout
+            if lidar_count is not None:
+                env["SANY_LOC_LIDAR_COUNT"] = str(lidar_count)
             if dual_core is not None:
                 env['LIGHTNING_LM_ORIN_DUAL_CORE'] = str(dual_core)
                 env.pop('XDG_RUNTIME_DIR', None)
@@ -162,6 +175,35 @@ exit 1
             files = {str(path.relative_to(run)): path.read_text()
                      for path in run.rglob("*") if path.is_file()}
             return result, files
+
+    def test_no_fallback_to_installed_registry_or_map(self):
+        for extra, expected in ((dict(missing_calibration=True), "vehicle_calibration.yaml"),
+                                (dict(map_override=""), "SANY_MAP_PATH"),
+                                (dict(map_override="relative"), "SANY_MAP_PATH"),
+                                (dict(lidar_count=2), "SANY_LOC_LIDAR_COUNT")):
+            with self.subTest(**extra):
+                result, files = self.run_launcher(0, 0, **extra)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected, result.stderr)
+                self.assertNotIn("logs/input_check.log", files)
+                self.assertNotIn("logs/run_loc_online.stdout.log", files)
+
+    def test_driver_master_does_not_force_four_localization_inputs(self):
+        result, files = self.run_launcher(0, 0, driver_layout="MASTER")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(files["logs/input_check.log"].count("--lidar "), 3)
+        self.assertNotIn("lidar_3", yaml.safe_load(files["config.yaml"])["multi_lidar"]["topics"])
+
+    def test_all_selected_inputs_are_checked(self):
+        for count in (3, 4):
+            with self.subTest(count=count):
+                result, files = self.run_launcher(0, 0, lidar_count=count)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                snapshot = yaml.safe_load(files["config.yaml"])
+                self.assertEqual(snapshot["vehicle_configuration"]["physical_lidar_layout"], "MASTER AND SLAVE")
+                self.assertEqual(snapshot["vehicle_configuration"]["lidar_count"], count)
+                self.assertEqual(files["logs/input_check.log"].count("--lidar "), count)
+                self.assertEqual(snapshot["multi_lidar"]["adaptive_load"]["tracking_lidar_count"], 3)
 
     def test_exit_rotates_managed_history_and_keeps_exit_code(self):
         result, files = self.run_launcher(0, 17, managed=True)

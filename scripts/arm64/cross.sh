@@ -48,7 +48,7 @@ export CMAKE_BUILD_PARALLEL_LEVEL="$jobs" MAKEFLAGS="-j$jobs"
 # rpath-link 仅供目标链接器解析间接依赖，不改变宿主工具和部署后的动态库路径。
 link_flags="-L/opt/third_party/glog-0.5.0/lib -L/opt/third_party/gflags-2.2.2/lib -Wl,-rpath-link,/opt/third_party/glog-0.5.0/lib:/opt/third_party/gflags-2.2.2/lib"
 link_flags+=" -Wl,-rpath-link,$ARM_LIB_DIRS"
-colcon build --executor sequential --packages-up-to lightning_lm --cmake-force-configure \
+colcon build --executor sequential --packages-up-to lightning_lm livox_ros_driver2_core cgi430_driver livox_sdk2 --cmake-force-configure \
     --event-handlers console_direct+ desktop_notification- \
     --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DBUILD_DOCS=OFF \
     "-DCMAKE_EXE_LINKER_FLAGS=$link_flags" "-DCMAKE_SHARED_LINKER_FLAGS=$link_flags" \

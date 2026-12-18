@@ -159,6 +159,8 @@ if(BUILD_TESTING)
             COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/scripts/deploy/test_deploy.py)
         add_test(NAME arm64_release_tools_test
             COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/scripts/arm64/test_release.py)
+    add_test(NAME wheel_packages_test
+            COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/scripts/arm64/test_wheel_packages.py)
         add_test(NAME sany_lidar_launcher_test
             COMMAND ${CMAKE_COMMAND} -E env "LIGHTNING_TEST_MAP_MANIFEST_TOOL=$<TARGET_FILE:export_map_manifest>"
                 ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/scripts/test_sany_lidar_launcher.py)

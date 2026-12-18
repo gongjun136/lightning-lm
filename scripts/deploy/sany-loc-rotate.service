@@ -5,4 +5,4 @@ Description=轮转定位历史运行目录
 Type=oneshot
 Nice=15
 IOSchedulingClass=idle
-ExecStart=:/bin/bash -ec 'source "$HOME/.config/sany/workspace.bash"; exec "${LIGHTNING_LOC_ROOT:-$SANY_WS/localization}/bin/run_loc.sh" --rotate-runs'
+ExecStart=/home/nvidia/wheel_loader/runnable/localization/install/bin/run_loc.sh --rotate-runs

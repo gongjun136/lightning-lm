@@ -40,7 +40,6 @@ add_definitions(-DROOT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/") # 设置项目根目�
 # 与源码仓相对结构保持一致，发版产物只需一个自包含的 install/ 目录。
 install(FILES
         config/sany/localization.yaml
-        config/sany/calibrations.yaml
         config/sany/orin_cpu_roles.bash
         DESTINATION share/${PROJECT_NAME}/config/sany)
 install(FILES
@@ -58,6 +57,7 @@ install(PROGRAMS
         scripts/rotate_runs.py
         DESTINATION share/${PROJECT_NAME}/scripts)
 install(FILES
+        scripts/deploy/wheel_launcher.py
         scripts/resolve_sany_config.py
         scripts/summarize_run_config.py
         scripts/monitor_pose_vel_silence.py
@@ -72,12 +72,11 @@ install(FILES
         DESTINATION share/${PROJECT_NAME}/scripts)
 install(PROGRAMS
         scripts/deploy/run_loc.sh
-        scripts/deploy/run_lidar.sh
-        scripts/deploy/switch_release.sh
-        DESTINATION share/${PROJECT_NAME}/deploy)
+        scripts/deploy/run_all.sh
+        scripts/deploy/diagnose_loc.sh
+        DESTINATION bin)
 install(FILES
         scripts/deploy/env.bash
-        scripts/deploy/site.bash
         scripts/deploy/sany-loc-rotate.service
         scripts/deploy/sany-loc-rotate.timer
         DESTINATION share/${PROJECT_NAME}/deploy)

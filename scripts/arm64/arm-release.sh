@@ -130,11 +130,11 @@ build() (
         flock -n -E 75 /work/lightning/builder.lock bash "$root/input/loc-job.sh"
     out="$batch/output/${root##*/}"
     mkdir "$out"
-    for f in release-arm64.tgz release-arm64.sha256 cross.log; do
+    for f in release-arm64.tgz release-arm64.sha256 wheel-loader.tgz wheel-loader.sha256 cross.log; do
         docker cp "$cid:$root/output/$f" "$out/"
     done
     cd "$out"
-    sha256sum --strict -c release-arm64.sha256
+    sha256sum --strict -c release-arm64.sha256 wheel-loader.sha256
     [[ $(tar xOzf release-arm64.tgz proof/commit) == "$sha" ]]
     cmp <(tar xOzf release-arm64.tgz proof/inputs.sha256) "$batch/input/inputs.sha256"
     cp "$batch/input/runtime-test.sh" "$here/verify-arm64-temp.py" .
@@ -145,7 +145,7 @@ verify() (
     [[ $# == 2 ]] || die 'verify 需要产物目录与完整 SHA'
     check_sha "$2"
     cd "$(realpath -e "$1")"
-    sha256sum --strict -c release-arm64.sha256
+    sha256sum --strict -c release-arm64.sha256 wheel-loader.sha256
     sha256sum --strict -c runtime-test.sha256
     [[ $(tar xOzf release-arm64.tgz proof/commit) == "$2" ]] || die '产物提交不一致'
     [[ $(tar xOzf release-arm64.tgz proof/docker_image | tail -1) == "$image_id" ]] || die '构建镜像不一致'

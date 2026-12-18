@@ -71,7 +71,7 @@ def member_path(item):
         require(len(path.parts) == 1 and item.isfile() and item.mode == 0o644, "根目录清单格式错误")
     if item.isfile() and (path.parts[0] == "tests" or path.as_posix() in TARGETS[:3] or
                           (path.as_posix().startswith(SHARE + "scripts/") and path.suffix == ".sh") or
-                          (path.as_posix().startswith(SHARE + "deploy/") and path.suffix == ".sh")):
+                          (path.as_posix().startswith("install/lightning_lm/bin/") and path.suffix == ".sh")):
         require(item.mode == 0o755, "缺少程序执行权限 " + str(path))
     return path
 
@@ -136,11 +136,12 @@ def verify(root, sha):
                          contract_id=contract, runtime_tests=list(TESTS)), "版本清单与构建证明不符")
     for key in ("config/sany/localization.yaml", "scripts/diagnose_localization.sh",
                 "scripts/run_sany_lidar_loc.sh", "scripts/run_sany_ins_only.sh",
-                "scripts/rotate_runs.py", "deploy/run_loc.sh", "deploy/run_lidar.sh",
-                "deploy/switch_release.sh", "deploy/env.bash", "deploy/site.bash",
+                "scripts/rotate_runs.py", "scripts/wheel_launcher.py", "deploy/env.bash",
                 "scripts/check_runtime_interfaces.py", "scripts/verify_localization_affinity.py",
                 "deploy/sany-loc-rotate.service", "deploy/sany-loc-rotate.timer", "release_meta.env"):
         require(SHARE + key in manifest, "缺少安装树运行文件 " + key)
+    for entry in ("run_loc.sh", "run_all.sh", "diagnose_loc.sh"):
+        require("install/lightning_lm/bin/" + entry in manifest, "缺少定位入口 " + entry)
     for interface in INTERFACES:
         package = interface.split("/")[0]
         for ext in (".msg", ".idl"):

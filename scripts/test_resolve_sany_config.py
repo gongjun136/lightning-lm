@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Verify VIN/layout selection, shared parameters and fail-closed vehicle startup."""
 import copy
+import hashlib
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -23,6 +25,120 @@ class SanyConfigTest(unittest.TestCase):
 
     def vehicle_config(self, vin="SANLV77EXSH000858", layout="MASTER AND SLAVE"):
         self.vehicle.write_text(yaml.safe_dump({"VIN": vin, "LIDAR": layout}))
+
+    def single_vehicle_calibration(self):
+        registry = yaml.safe_load((CONFIG / "calibrations.yaml").read_text())
+        profile = next(iter(registry.pop("vehicles").values()))
+        registry["extrinsics"] = profile.pop("extrinsics")
+        return dict(profile, VIN="TEST_VEHICLE", lidar=registry)
+
+    def test_external_calibration_is_independent_of_wiring_and_old_registry(self):
+        profile = self.single_vehicle_calibration()
+        profile.update(wheel_speed_scale_mps_per_rpm=0.002, calibration_id="test-calibration")
+        path = self.vehicle.parent / "vehicle_calibration.yaml"
+        path.write_text(yaml.safe_dump(profile))
+        for layout, count in (("MASTER", 3), ("MASTER AND SLAVE", 4)):
+            with self.subTest(layout=layout, count=count):
+                self.vehicle_config(profile["VIN"], layout)
+                original = self.vehicle.read_bytes()
+                config = resolve(CONFIG / "localization.yaml", self.vehicle,
+                                 vehicle_calibration=path, lidar_count=count)
+                vehicle = config["vehicle_configuration"]
+                self.assertEqual(vehicle["physical_lidar_layout"], layout)
+                self.assertEqual(vehicle["calibration_id"], profile["calibration_id"])
+                self.assertEqual(vehicle["lidar_count"], count)
+                self.assertEqual(vehicle["calibrations_sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+                self.assertEqual(vehicle["vehicle_config_sha256"], hashlib.sha256(original).hexdigest())
+                self.assertEqual(self.vehicle.read_bytes(), original)
+                self.assertEqual(config["system"]["wheel_speed_scale_mps_per_rpm"], 0.002)
+                self.assertEqual(len(config["multi_lidar"]["extrinsics"]), count)
+                self.assertEqual("rear" in required_radar_roles(config), count == 4)
+                self.assertEqual(config["multi_lidar"]["adaptive_load"]["cloud_publish_min_lidars"], count)
+                self.assertEqual(config["multi_lidar"]["adaptive_load"]["tracking_lidar_count"], 3)
+
+    def test_external_calibration_rejects_mismatched_or_malformed_data(self):
+        self.vehicle_config("TEST_VEHICLE", "MASTER")
+        path = self.vehicle.parent / "vehicle_calibration.yaml"
+        for mutate in (
+            lambda c: c.update(VIN="OTHER_VEHICLE"),
+            lambda c: c.update(calibration_id=""),
+            lambda c: c.update(wheel_speed_scale_mps_per_rpm=-1),
+            lambda c: c["lidar"].update(primary_lidar_id=False),
+            lambda c: c["lidar"].update(translation_unit="mm"),
+            lambda c: c["lidar"].update(transform_convention="other"),
+            lambda c: c["lidar"]["extrinsics"]["lidar0"]["T"].__setitem__(3, 1.0),
+            lambda c: c["lidar"]["extrinsics"]["lidar3"]["T"].__setitem__(0, 5.0),
+            lambda c: c["lidar"]["extrinsics"]["lidar1"]["T"].__setitem__(0, float("nan")),
+            lambda c: c["lidar"]["extrinsics"]["lidar1"]["T"].pop(),
+        ):
+            profile = self.single_vehicle_calibration()
+            mutate(profile)
+            path.write_text(yaml.safe_dump(profile))
+            with self.assertRaises(ValueError):
+                resolve(CONFIG / "localization.yaml", self.vehicle,
+                        vehicle_calibration=path, lidar_count=3)
+
+    def test_production_disallows_registry_even_for_a_known_vin(self):
+        self.vehicle_config()
+        output = self.vehicle.parent / "resolved.yaml"
+        env = dict(os.environ, LIGHTNING_LM_RUN_MODE="production",
+                   SANY_VEHICLE_CALIBRATION=str(self.vehicle.parent / "missing.yaml"))
+        command = [sys.executable, str(REPO / "scripts/resolve_sany_config.py"),
+                   "--base-config", str(CONFIG / "localization.yaml"),
+                   "--vehicle-config", str(self.vehicle), "--output", str(output)]
+        for flags in ([], ["--calibrations", str(CONFIG / "calibrations.yaml")]):
+            result = subprocess.run(command + flags, env=env, text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(output.exists())
+
+    def test_ins_audit_is_inside_run_and_only_clouds_need_calibration(self):
+        root = self.vehicle.parent
+        self.vehicle_config("TEST_VEHICLE", "MASTER")
+        (root / "setup.bash").write_text(":\n")
+        ros2 = root / "ros2"
+        ros2.write_text("""#!/bin/bash
+[[ "$1 $2 $3" == 'run lightning_lm run_loc_online' && "$4" == "--config=$PWD/config.yaml" ]] || exit 71
+[[ "$ROS_LOG_DIR" == "$PWD/logs/ros" ]] || exit 72
+if flock -xn .run.lock true; then exit 73; fi
+echo "mock INS"
+""")
+        ros2.chmod(0o755)
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("SANY_", "LIGHTNING_LM_"))}
+        calibration = root / "vehicle_calibration.yaml"
+        env.update(PATH=str(root) + os.pathsep + env["PATH"],
+                   LIGHTNING_LM_ROS_SETUP=str(root / "setup.bash"),
+                   LIGHTNING_LM_INSTALL_SETUP=str(root / "setup.bash"),
+                   LIGHTNING_LM_RUN_MODE="production", SANY_VEHICLE_CONFIG=str(self.vehicle),
+                   SANY_VEHICLE_CALIBRATION=str(calibration))
+        for clouds, calibrated in ((False, False), (True, False), (True, True)):
+            with self.subTest(clouds=clouds, calibrated=calibrated):
+                site = root / "site.yaml"
+                site.write_text(yaml.safe_dump({
+                    "system": {"localization_mode": "ins_only"},
+                    "ins_only": {"audit_root": "/old/workspace/runs"},
+                    "cloud": {"enabled": clouds, "lidar_config": "/old/workspace/missing.yaml"}}))
+                if calibrated:
+                    calibration.write_text(yaml.safe_dump(self.single_vehicle_calibration()))
+                out = root / f"runs-{clouds}-{calibrated}"
+                env["LIGHTNING_LM_OUT_ROOT"] = str(out)
+                proc = subprocess.run(["bash", str(REPO / "scripts/run_sany_ins_only.sh"), str(site)],
+                                      env=env, capture_output=True, text=True, timeout=20)
+                run = next(out.glob("sany_ins_*"))
+                if clouds and not calibrated:
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn("vehicle_calibration.yaml", proc.stderr)
+                    self.assertFalse((run / "logs/run_loc_online.stdout.log").exists())
+                    continue
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                resolved = yaml.safe_load((run / "config.yaml").read_text())
+                self.assertEqual(resolved["ins_only"]["audit_root"], str(run))
+                self.assertEqual((run / "logs/run_loc_online.stdout.log").read_text().strip(), "mock INS")
+                if clouds:
+                    path = Path(resolved["cloud"]["lidar_config"])
+                    self.assertEqual(path, run / "lidar_config.yaml")
+                    self.assertEqual(len(required_radar_roles(yaml.safe_load(path.read_text()))), 3)
+                else:
+                    self.assertFalse((run / "lidar_config.yaml").exists())
 
     def test_each_vin_and_layout_for_both_modes(self):
         registry = yaml.safe_load((CONFIG / "calibrations.yaml").read_text())

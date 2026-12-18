@@ -109,7 +109,9 @@ def rotate(root, *, count, max_bytes, days, warning, emergency, dry_run=False, b
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         runs = []
-        for path in root.glob('sany_lidar_*'):
+        for path in root.iterdir():
+            if not path.name.startswith(('sany_lidar_', 'sany_ins_')):
+                continue
             info = path.lstat()
             if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or path.is_mount():
                 continue
@@ -144,19 +146,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--before-launch', action='store_true')
     parser.add_argument('--dry-run', action='store_true')
-    parser.add_argument('--runs-root', help='指定定位运行目录，默认取 $LIGHTNING_LOC_ROOT/runs/loc')
+    parser.add_argument('--runs-root', help='指定定位运行目录，默认取 /home/nvidia/Sany/runs/loc')
     args = parser.parse_args()
     if args.runs_root:
         root = Path(args.runs_root)
     else:
-        loc_root = os.environ.get('LIGHTNING_LOC_ROOT')
-        if not loc_root:
-            sys.exit('缺少 LIGHTNING_LOC_ROOT 或 --runs-root')
+        loc_root = os.environ.get('LIGHTNING_LOC_ROOT', '/home/nvidia/Sany')
         root = Path(loc_root) / 'runs/loc'
     if not root.is_absolute() or root.parent.parent == Path('/'):
         sys.exit('定位运行目录无效')
     rotate(root, count=30, max_bytes=120 * GIB, days=14, warning=300 * GIB, emergency=100 * GIB,
-           dry_run=args.dry_run, before=args.before_launch and os.getenv('LOCALIZATION_MODE', 'lidar') == 'lidar')
+           dry_run=args.dry_run, before=args.before_launch)
 
 
 if __name__ == '__main__':

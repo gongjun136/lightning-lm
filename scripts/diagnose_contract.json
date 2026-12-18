@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "contract_id": "36e2f929e2941c94783055843b489f7fc2e9b5aeac2f3aade4674549a482b2de",
+  "contract_id": "b38cb3ac2fc8e97648f13f80cc87676c4582239fc90a42ede90a09eb796ff9c5",
   "reviewed_sources": {
     "src/app/run_loc_online.cc": "a50c6df8742a3bcc04870c0f780dabee36c2a2c7b3d6166925b20620f04ce947",
     "src/utils/compute_budget.cc": "32532e2215ba7975619834558daa32c1fe1bfbd5fae5856cb63dcc5f992eb782",
@@ -62,7 +62,7 @@
     "scripts/match_failure_birdseye.py": "d17e72ccd5f02f5d93598d1a528e9379b7c8a5ed32f1e4a18edc57a6c3adf59f",
     "scripts/localization_log_events.py": "a34d3024b25caca0e0bb8b0fcb8261fcbe208082cf494f05b742d045f7a6ec44",
     "scripts/analyze_localization_health_log.py": "92a12e1e3046483ba03bbadf316ed05b79f723e90d59a06cea4f316ea8f4656f",
-    "scripts/run_sany_lidar_loc.sh": "0f06a609a4d80eec510ef28c063eda073f036f9b8886f3529aceb238ee5f6ed6",
+    "scripts/run_sany_lidar_loc.sh": "6a952f40c4d5a13a4b5fca903a020178b438666e525b85bebf0560cd1a3e4743",
     "config/sany/orin_cpu_roles.bash": "6803d144d4a597bb4896bd144f57a9dfc2eeb88f107c40bf704550ae4416451b",
     "src/core/system/imu_qos.h": "7918a140aea0f09969138df5a6e5847b9ab8c4d920de32f381fe91cc7693450b",
     "src/core/system/loc_system.cc": "4609f14d5ba1abf9f8c2cf18fb96162d5c00a0c05d9e5df5605ee67d66f0e934",
@@ -74,6 +74,6 @@
     "config/sany/localization.yaml#diagnostics": "1116d6945146fb2b30c2100c30de758bef18932f83314abe3652e9fe67f720ba",
     "config/sany/localization.yaml#relocalization": "c440a7bb42a57f4c697a7d96eaa865daad04e7591bf3f15bfa42006c359b5b01",
     "config/sany/localization.yaml#lidar_loc": "4e3e6e384a127e542e28ba2e15069e382ef17128db7a976d6229f2d9aa35174b",
-    "workspace.repos": "5d2f9c24b66c6521842121795a48a97ffdae20830b82e77c98ee4df18116b82f"
+    "workspace.repos": "fd18bbded07c59086f42b88675b6107d5567ec5144f82deb4c90251c9bd6c83e"
   }
 }

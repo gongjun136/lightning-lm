@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SANY LiDAR localization: defaults, input checks, optional recording/diagnostics,
 # C++ run_loc_online launch, and process-group cleanup in one entry point.
-# 现场入口 ${SANY_WS}/run_loc.sh，开发入口 bash scripts/run_sany_lidar_loc.sh [run_name]。
+# 现场入口 runnable/localization/install/bin/run_loc.sh，开发入口 bash scripts/run_sany_lidar_loc.sh [run_name]。
 # production/diagnostic controls overhead; it does not change the localization algorithm.
 # 看门狗只采集快照，定位算法负责重定位与恢复。
 # Detailed guide: docs/getting_started/shell_script_guide.md (SANY LiDAR section).
@@ -17,13 +17,12 @@ trap 'status=$?; printf "ERROR: localization launcher failed (exit=%s, line=%s):
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-42}"
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-WS="${LIGHTNING_LM_WS:-${SANY_WS:-$(dirname -- "$script_dir")}}"
 REPO="${LIGHTNING_LM_REPO_DIR:-$(dirname -- "$script_dir")}"
-MAP_DIR="${WS}/maps/current"
-
-export LIGHTNING_LM_INSTALL_SETUP="${LIGHTNING_LM_INSTALL_SETUP:-${REPO}/install/setup.bash}"
-export SANY_MAP_PATH="${SANY_MAP_PATH:-${MAP_DIR}}"
-export LIGHTNING_LM_OUT_ROOT="${LIGHTNING_LM_OUT_ROOT:-${WS}/runs}"
+export PYTHONDONTWRITEBYTECODE=1
+export LIGHTNING_LM_INSTALL_SETUP="${LIGHTNING_LM_INSTALL_SETUP:-${REPO}/install/local_setup.bash}"
+export LIGHTNING_LM_OUT_ROOT="${LIGHTNING_LM_OUT_ROOT:-/home/nvidia/Sany/runs/loc}"
+export SANY_VEHICLE_CALIBRATION="${SANY_VEHICLE_CALIBRATION:-/opt/conf/vehicle_calibration.yaml}"
+export SANY_LOC_LIDAR_COUNT="${SANY_LOC_LIDAR_COUNT:-3}"
 export SANY_VEHICLE_CONFIG="${SANY_VEHICLE_CONFIG:-/opt/conf/vehicle_config.yaml}"
 export SANY_ENABLE_CAN_OBSERVATION="${SANY_ENABLE_CAN_OBSERVATION:-1}"
 export SANY_WHEEL_SPEED_TOPIC="${SANY_WHEEL_SPEED_TOPIC:-/SpeThrCAN4_topic}"
@@ -36,7 +35,7 @@ export LIGHTNING_LM_LIO_THREADS="${LIGHTNING_LM_LIO_THREADS:-1}"
 # [sany-lidar-field-defaults]
 repo_dir="${REPO}"
 ros_setup="${LIGHTNING_LM_ROS_SETUP:-/opt/ros/humble/setup.bash}"
-install_setup="${LIGHTNING_LM_INSTALL_SETUP:-${repo_dir}/install/setup.bash}"
+install_setup="$LIGHTNING_LM_INSTALL_SETUP"
 default_config_path="${repo_dir}/config/sany/localization.yaml"
 # [sany-lidar-runtime-settings]
 config_path="${LIGHTNING_LM_CONFIG:-${default_config_path}}"
@@ -94,7 +93,7 @@ usage() {
   cat <<'EOF'
 Usage:
   Read-only diagnosis: bash scripts/run_sany_lidar_loc.sh --diagnose [path] [--color auto|always|never] [--json]
-  现场启动请使用 "${SANY_WS}/run_loc.sh"
+  现场启动请使用 runnable/localization/install/bin/run_loc.sh
   Development:
   LIGHTNING_LM_CONFIG=/absolute/config.yaml \
   SANY_MAP_PATH=/absolute/map/path \
@@ -107,12 +106,14 @@ Required before launch:
      are used when CAN observation is enabled. Missing CAN does not block startup.
 
 Useful environment variables:
-  SANY_MAP_PATH              地图绝对路径，现场默认使用 $SANY_WS/maps/current
+  SANY_MAP_PATH              必填，指定地图目录的绝对路径
   LIGHTNING_LM_CONFIG         Override the bundled localization YAML
   LIGHTNING_LM_ROS_SETUP      ROS setup (default: /opt/ros/humble/setup.bash)
   SANY_VEHICLE_CONFIG        VIN/LIDAR YAML (default: /opt/conf/vehicle_config.yaml)
-  LIGHTNING_LM_INSTALL_SETUP  Built workspace setup.bash
-  LIGHTNING_LM_OUT_ROOT       Run root (default: $LIGHTNING_LM_WS/runs)
+  SANY_VEHICLE_CALIBRATION   Single-vehicle calibration (default: /opt/conf/vehicle_calibration.yaml)
+  SANY_LOC_LIDAR_COUNT       Active input count, 3 or 4 (default: 3, independent of the driver)
+  LIGHTNING_LM_INSTALL_SETUP  Workspace local_setup.bash
+  LIGHTNING_LM_OUT_ROOT       Run root (default: /home/nvidia/Sany/runs/loc)
   SANY_RECORD_BAG             Record a background MCAP: 1=yes, 0=no (default: 0)
   SANY_TOPIC_WAIT_SECONDS     Sensor delivery and timestamp check timeout (default: 60)
   SANY_ENABLE_POSE_VEL_WATCHDOG
@@ -126,11 +127,9 @@ Useful environment variables:
   SANY_ENABLE_FIXED_MAP_TRANSFORM  Deprecated and ignored; the selected map owns its transform
   SANY_WHEEL_SPEED_TOPIC      Motor-speed topic (default: /SpeThrCAN4_topic)
   SANY_IMU_TOPIC              If set, must match the resolved primary IMU in YAML
-  LIGHTNING_LM_WS             Workspace path used by legacy fallback defaults
-  LIGHTNING_LM_REPO_DIR       运行目录，默认使用本脚本所在目录的上级目录
+  LIGHTNING_LM_REPO_DIR       Package share directory containing scripts/ and config/
   ROS_DOMAIN_ID              ROS domain (default: 42)
-  LIGHTNING_LM_RUN_MODE       diagnostic or production (default: diagnostic;
-                              ${SANY_WS}/run_loc.sh 使用站点配置)
+  LIGHTNING_LM_RUN_MODE       diagnostic or production (field launcher sets production)
   LIGHTNING_LM_COMPUTE_PROFILE
                               Full per-frame timing in results/compute_profile.log: 1=yes, 0=no
                               (mode default: diagnostic=1, production=0; explicit overrides win)
@@ -267,12 +266,10 @@ fi
 [[ "${wheel_speed_topic}" == /* ]] || fail "SANY_WHEEL_SPEED_TOPIC must be an absolute topic name."
 [[ "${out_root}" == /* ]] || fail "LIGHTNING_LM_OUT_ROOT must be absolute."
 [[ "${config_path}" == /* ]] || fail "LIGHTNING_LM_CONFIG must be absolute."
-if [[ -n "${map_path}" && "${map_path}" != /* ]]; then
-  fail "SANY_MAP_PATH must be absolute when set."
-fi
-if [[ -n "${map_path}" && ! -e "${map_path}" ]]; then
-  fail "SANY_MAP_PATH does not exist: ${map_path}"
-fi
+[[ "$map_path" == /* && -d "$map_path" ]] || fail "SANY_MAP_PATH must be an existing absolute map directory."
+[[ "$SANY_LOC_LIDAR_COUNT" == 3 || "$SANY_LOC_LIDAR_COUNT" == 4 ]] || fail "SANY_LOC_LIDAR_COUNT must be 3 or 4."
+[[ "$SANY_VEHICLE_CONFIG" == /* && "$SANY_VEHICLE_CALIBRATION" == /* ]] ||
+  fail "SANY_VEHICLE_CONFIG and SANY_VEHICLE_CALIBRATION must be absolute."
 [[ "${topic_wait_seconds}" =~ ^[1-9][0-9]*$ ]] || fail "SANY_TOPIC_WAIT_SECONDS must be positive."
 if [[ "${enable_pose_vel_watchdog}" == "1" ]]; then
   [[ "${pose_vel_timeout_seconds}" =~ ^[1-9][0-9]*$ ]] ||
@@ -360,7 +357,9 @@ finish_run() {
   fi
 }
 trap finish_run EXIT
-mkdir -p "${run_dir}/logs" "${run_dir}/snapshots" "${run_dir}/results"
+export ROS_LOG_DIR="$run_dir/logs/ros"
+mkdir -p "$ROS_LOG_DIR" "${run_dir}/snapshots" "${run_dir}/results"
+cd -- "$run_dir"
 unset LIGHTNING_LM_COMPUTE_PROFILE_PATH
 if [[ "${compute_profile}" == "1" ]]; then
   export LIGHTNING_LM_COMPUTE_PROFILE_PATH="${run_dir}/results/compute_profile.log"
@@ -377,12 +376,8 @@ if [[ -n "${fixed_map_transform}" ]]; then
 fi
 config_path="$(python3 "${script_dir}/resolve_sany_config.py" \
   --base-config "${config_path}" --vehicle-config "${SANY_VEHICLE_CONFIG}" \
-  --calibrations "${repo_dir}/config/sany/calibrations.yaml" \
+  --vehicle-calibration "${SANY_VEHICLE_CALIBRATION}" --lidar-count "${SANY_LOC_LIDAR_COUNT}" \
   --output "${run_dir}/config.yaml")" || fail "vehicle configuration resolution failed"
-lidar_layout="$(python3 -c 'import sys,yaml; print(yaml.safe_load(open(sys.argv[1]))["vehicle_configuration"]["lidar_count"])' "${config_path}")"
-if [[ -n "${SANY_LIDAR_LAYOUT:-}" && "${SANY_LIDAR_LAYOUT}" != "${lidar_layout}" ]]; then
-  fail "SANY_LIDAR_LAYOUT conflicts with vehicle_config.yaml LIDAR; remove the legacy override"
-fi
 # The selected map owns its output frame; shared/vehicle YAMLs cannot supply its alignment.
 ros2 run lightning_lm export_map_manifest --map="${map_path}" \
   --apply_to_config="${config_path}" \
@@ -657,7 +652,8 @@ wait_for_inputs || fail "required sensor deliveries are unavailable; see ${run_d
   echo "started_at=$(date --iso-8601=ns)"
   echo "repo_dir=${repo_dir}"
   echo "config_path=${config_path}"
-  echo "map_path=${map_path:-<from-config>}"
+  echo "map_path=${map_path}"
+  echo "loc_lidar_count=$SANY_LOC_LIDAR_COUNT"
   echo "run_dir=${run_dir}"
   echo "match_failure_dir=${run_dir}/match_failures"
   echo "incident_dir=${run_dir}/results/incidents"
@@ -758,10 +754,8 @@ algorithm_args=(
   --config="${config_path}"
   --output_published_tum="${run_dir}/results/trajectory_published_rear_axle.tum"
   --incident_dir="${run_dir}/results/incidents"
+  --map="${map_path}"
 )
-if [[ -n "${map_path}" ]]; then
-  algorithm_args+=(--map="${map_path}")
-fi
 # [sany-lidar-launch-arguments]
 
 if [[ "${record_bag}" == "1" ]]; then

@@ -77,9 +77,9 @@ for entry in run_sany_lidar_loc.sh run_sany_ins_only.sh diagnose_localization.sh
     bash -n "$share/scripts/$entry"
     chmod 0755 "$share/scripts/$entry"
 done
-for entry in run_loc.sh run_lidar.sh switch_release.sh; do
-    bash -n "$share/deploy/$entry"
-    chmod 0755 "$share/deploy/$entry"
+for entry in run_loc.sh run_all.sh diagnose_loc.sh; do
+    bash -n "install/lightning_lm/bin/$entry"
+    chmod 0755 "install/lightning_lm/bin/$entry"
 done
 chmod 0755 "$share/scripts/rotate_runs.py"
 file install/lightning_lm/lib/lightning_lm/{run_loc_online,check_localization_inputs,export_map_manifest} \
@@ -102,3 +102,18 @@ chmod 0644 "$out"
 mv -f "$out" release-arm64.tgz
 sha256sum release-arm64.tgz | tee release-arm64.sha256
 du -h release-arm64.tgz
+# 归档用于隔离验证。部署只复制 wheel_loader 下对应的实体 install/。
+python3 -B "$workspace/src/lightning-lm/scripts/arm64/wheel_packages.py" \
+    --workspace "$workspace" --install "$workspace/install" --loc "$pkg/install" \
+    --output "$root/output/wheel_loader"
+mkdir -p driver-tests
+for name in cgi430_driver livox_ros_driver2_core; do
+    for binary in "$workspace/build/$name"/*_test; do
+        [[ -x $binary && -f $binary ]] || continue
+        file "$binary" | grep -q 'ARM aarch64'
+        install -Dm755 "$binary" "driver-tests/$name/${binary##*/}"
+    done
+    [[ -d driver-tests/$name ]]
+done
+tar --sort=name --numeric-owner --owner=0 --group=0 -czf wheel-loader.tgz wheel_loader driver-tests
+sha256sum wheel-loader.tgz > wheel-loader.sha256

@@ -6,11 +6,11 @@ repositories:
   cgi430_driver:
     type: git
     url: git@github.com:gongjun136/cgi430_driver.git
-    version: 0c71262888452f26be77844ccc85674649868893
+    version: 636989a2056a92817e5c918cd143d679beded807
   livox_ros_driver2:
     type: git
     url: git@github.com:gongjun136/livox_ros_driver2.git
-    version: 6d6b06531f615275883f2402d7036c82f00e277a
+    version: 9864c8baf979b3dfacc99427f8eb0f9d646f4e53
   Livox-SDK2:
     type: git
     url: git@github.com:gongjun136/Livox-SDK2.git
