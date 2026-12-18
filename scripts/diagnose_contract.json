@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "contract_id": "b38cb3ac2fc8e97648f13f80cc87676c4582239fc90a42ede90a09eb796ff9c5",
+  "contract_id": "654df29e0bb60f9484934a7a5e25546e8e3124075abf17b5f68573a04c5ad0e6",
   "reviewed_sources": {
     "src/app/run_loc_online.cc": "a50c6df8742a3bcc04870c0f780dabee36c2a2c7b3d6166925b20620f04ce947",
     "src/utils/compute_budget.cc": "32532e2215ba7975619834558daa32c1fe1bfbd5fae5856cb63dcc5f992eb782",
@@ -74,6 +74,6 @@
     "config/sany/localization.yaml#diagnostics": "1116d6945146fb2b30c2100c30de758bef18932f83314abe3652e9fe67f720ba",
     "config/sany/localization.yaml#relocalization": "c440a7bb42a57f4c697a7d96eaa865daad04e7591bf3f15bfa42006c359b5b01",
     "config/sany/localization.yaml#lidar_loc": "4e3e6e384a127e542e28ba2e15069e382ef17128db7a976d6229f2d9aa35174b",
-    "workspace.repos": "fd18bbded07c59086f42b88675b6107d5567ec5144f82deb4c90251c9bd6c83e"
+    "workspace.repos": "49be9d4c80f075a94afd73d204c81cf91006dd8ac630684fdcb22a0f6b1940d5"
   }
 }
