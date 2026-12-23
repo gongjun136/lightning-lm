@@ -40,6 +40,7 @@
 #include "core/localization/btc_relocalizer.h"
 #include "core/localization/solid_relocalizer.h"
 #include "core/maps/map_frame.h"
+#include "core/localization/runtime_dtc.h"
 #include "io/file_io.h"
 #include "io/yaml_io.h"
 #include "ui/pangolin_window.h"
@@ -141,6 +142,10 @@ LidarLoc::~LidarLoc() {
 }
 
 bool LidarLoc::Init(const std::string& config_path) {
+    const auto map_failed = [this]() {
+        if (options_.runtime_dtc) options_.runtime_dtc->MarkMapFailed();
+        return false;
+    };
     // 阶段 1：读取预算并检查地图元数据。
     YAML_IO yaml(config_path);
     const YAML::Node root = YAML::LoadFile(config_path);
@@ -184,7 +189,7 @@ bool LidarLoc::Init(const std::string& config_path) {
         if (!map_frame::LoadMetadata(
                 options_.map_option_.map_path_, metadata, map_frame_error)) {
             LOG(ERROR) << "event=LOC_MAP_FRAME_INVALID 定位地图坐标系无效 detail=" << map_frame_error;
-            return false;
+            return map_failed();
         }
     }
     // 阶段 2：读取跟踪与重定位门控。
@@ -192,6 +197,11 @@ bool LidarLoc::Init(const std::string& config_path) {
     options_.map_option_.max_pts_in_dyn_chunk_ = yaml.GetValue<int>("maps", "max_pts_dyn_chunk");
     options_.map_option_.load_map_size_ = yaml.GetValue<int>("maps", "load_map_size");
     options_.map_option_.unload_map_size_ = yaml.GetValue<int>("maps", "unload_map_size");
+    if (options_.runtime_dtc && (options_.map_option_.load_map_size_ < 0 ||
+        options_.map_option_.unload_map_size_ < options_.map_option_.load_map_size_)) {
+        LOG(ERROR) << "event=LOC_CONFIG_INVALID 地图半径必须满足 0 <= load_map_size <= unload_map_size";
+        return false;
+    }
 
     options_.update_kf_dis_ = yaml.GetValue<double>("lidar_loc", "update_kf_dis");
     options_.update_lidar_loc_score_ = yaml.GetValue<double>("lidar_loc", "update_lidar_loc_score");
@@ -536,24 +546,34 @@ bool LidarLoc::Init(const std::string& config_path) {
         options_.relocalization_debug_dir_.clear();
     }
     map_ = std::make_shared<TiledMap>(options_.map_option_);
-    if (!map_->LoadMapIndex()) return false;
     std::future<bool> worker_validation;
-    if (options_.enable_relocalization_map_consistency_) {
-        if (worker_mode_) {
-            // 全局点云索引和检索库各自只读地图文件，完成两项初始化才通知父进程。
-            worker_validation = std::async(std::launch::async | std::launch::deferred,
-                                            [this] { return BuildRelocalizationMapCache(); });
-        } else if (!BuildRelocalizationMapCache()) {
-            return false;
+    try {
+        if (!map_->LoadMapIndex(options_.runtime_dtc != nullptr)) return map_failed();
+        if (options_.enable_relocalization_map_consistency_ || options_.runtime_dtc) {
+            if (worker_mode_) {
+                // 全局点云索引和检索库各自只读地图文件，完成两项初始化才通知父进程。
+                worker_validation = std::async(std::launch::async | std::launch::deferred,
+                                                [this] { return BuildRelocalizationMapCache(); });
+            } else if (!BuildRelocalizationMapCache()) {
+                return map_failed();
+            }
         }
+    } catch (const std::exception& error) {
+        LOG(ERROR) << "event=MAP_INDEX_LOAD_FAILED 地图加载或索引建立失败 detail=" << error.what();
+        return map_failed();
     }
 
-    auto fps = map_->GetAllFP();
-    if (!fps.empty()) {
-        map_->LoadOnPose(fps.front().pose_);
-        // 加载首块地图以保留分块滞回。独立平面精配进程在实际候选到达后再建目标。
-        if (!worker_mode_ || options_.relocalization_refinement_backend_ != "plane_icp")
-            UpdateGlobalMap();
+    try {
+        const auto fps = map_->GetAllFP();
+        if (!fps.empty()) {
+            map_->LoadOnPose(fps.front().pose_);
+            // 起点只是候选，局部平面目标不足时仍允许从其他候选初始化。
+            if (!worker_mode_ || options_.relocalization_refinement_backend_ != "plane_icp")
+                UpdateGlobalMap();
+        }
+    } catch (const std::exception& error) {
+        LOG(ERROR) << "event=MAP_INDEX_LOAD_FAILED 地图初始目标构建异常 detail=" << error.what();
+        return map_failed();
     }
 
     // 阶段 6：初始化全局重定位后端。
@@ -573,13 +593,13 @@ bool LidarLoc::Init(const std::string& config_path) {
         if (export_options.normalize_start_ground_z) {
             LOG(ERROR) << "event=LOC_DATABASE_FRAME_INVALID 归一化地图要求坐标系一致的 "
                        << relocalization_backend_name_ << " 重定位数据库";
-            return false;
+            return global_relocalizer_->MapLoadFailed() ? map_failed() : false;
         }
         LOG(WARNING) << relocalization_backend_name_
                      << " 重定位不可用，继续启用 NDT 定位";
     }
 
-    if (worker_validation.valid() && !worker_validation.get()) return false;
+    if (worker_validation.valid() && !worker_validation.get()) return map_failed();
     if (worker_mode_) return global_relocalizer_->IsReady();
     if (threading::DualCoreTracking()) {
         // 保留启动时的数据库和坐标系检查，但不在常驻进程中保留检索线程池。
@@ -1063,6 +1083,10 @@ bool LidarLoc::BuildRelocalizationMapCache() {
     Vec3d maximum = Vec3d::Constant(-std::numeric_limits<double>::infinity());
     for (const auto& point : static_map->points) {
         if (!std::isfinite(point.x) || !std::isfinite(point.y) || !std::isfinite(point.z)) continue;
+        if (options_.runtime_dtc && !map_->ExpectStaticPoint(Vec2f(point.x, point.y))) {
+            LOG(ERROR) << "event=LOC_VALIDATION_MAP_FAILED 全局地图坐标超出分块范围";
+            return false;
+        }
         const Vec3d position(point.x, point.y, point.z);
         minimum = minimum.cwiseMin(position);
         maximum = maximum.cwiseMax(position);
@@ -1072,6 +1096,7 @@ bool LidarLoc::BuildRelocalizationMapCache() {
         return false;
     }
 
+    if (!options_.enable_relocalization_map_consistency_) return true;
     std::vector<std::unique_ptr<pcl::KdTreeFLANN<PointType>>> kdtrees;
     const int count = options_.relocalization_validation_workers_;
     kdtrees.reserve(static_cast<std::size_t>(count));
@@ -2493,6 +2518,11 @@ void LidarLoc::Align(const CloudPtr& input, const ImplementEchoFrame& echo_frame
     // 按本帧 LO 外推初值加载地图；下方的 DR/self 试探分支当前被注释。
     profiling::Stopwatch map_load_profile_timer(profiling::ComputeProfilingEnabled());
     map_->LoadOnPose(guess_from_lo);
+    if (options_.runtime_dtc) {
+        if (const auto complete = map_->CheckTrackingCoverage(guess_from_lo)) {
+            options_.runtime_dtc->ObserveCoverage(*complete);
+        }
+    }
     frame_profiling_.map_load = map_load_profile_timer.Stop();
 
     // 仅替换健康跟踪的 NDT 源。地图验收、ICP、原始快照、LIO 和完整发布云均保留原输入。
@@ -2513,7 +2543,7 @@ void LidarLoc::Align(const CloudPtr& input, const ImplementEchoFrame& echo_frame
     frame_profiling_.implement_filter = implement_timer.Stop();
     const auto match_start = std::chrono::steady_clock::now();
     loc_success_lo = Localize(current_pose_esti, fitness_score, input, output_cloud, false, echo.cloud,
-                              degraded_ndt_limit);
+                              degraded_ndt_limit, options_.runtime_dtc.get());
     frame_profiling_.tracking_match_sec =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - match_start).count();
     double score_lo = fitness_score;
@@ -2943,7 +2973,7 @@ bool LidarLoc::CheckLidarOdomValid(const SE3& current_pose_esti, double& delta_p
 }
 
 bool LidarLoc::Localize(SE3& pose, double& confidence, CloudPtr input, CloudPtr output, bool use_rough_res,
-                        const CloudPtr& tracking_source, std::size_t degraded_ndt_limit) {
+                        const CloudPtr& tracking_source, std::size_t degraded_ndt_limit, dtc::RuntimeDtc* match_dtc) {
     // 阶段 1：准备目标与初值。
     // 只限制常规跟踪。连续拒绝次数在里程计及地图验收后更新，也覆盖 NDT 收敛但验收失败。
     const bool tracking = loc_inited_ && !use_rough_res;
@@ -2961,13 +2991,15 @@ bool LidarLoc::Localize(SE3& pose, double& confidence, CloudPtr input, CloudPtr 
         LOG(INFO) << "event=LOC_MATCH_GUESS 定位匹配初值 pose=" << pose.translation().transpose();
     }
 
-    if (pcl_ndt_->getInputTarget() == nullptr) {
+    if (!pcl_ndt_ || pcl_ndt_->getInputTarget() == nullptr) {
         last_match_stats_.registration_reason = "ndt_target_unavailable";
         LOG(INFO) << "event=LOC_TARGET_EMPTY 定位目标点云为空，跳过匹配";
         return false;
     }
 
     // 阶段 2：执行 NDT 并检查基础结果。
+    // 仅正常跟踪调用传入监视器，目标为空而跳过的帧不能充当恢复证据。
+    if (match_dtc) match_dtc->BeginMatch(std::chrono::steady_clock::now());
     UL lock(match_mutex_);
     NDTType::Ptr ndt = nullptr;
 
@@ -3066,6 +3098,7 @@ bool LidarLoc::Localize(SE3& pose, double& confidence, CloudPtr input, CloudPtr 
     }
     last_match_stats_.success = loc_success;
     last_match_stats_.active_map_chunks = map_ ? map_->NumActiveChunks() : 0;
+    if (match_dtc) match_dtc->EndMatch(std::chrono::steady_clock::now());
 
     return loc_success;
 }
@@ -3160,7 +3193,7 @@ bool LidarLoc::AssignDRPose(double timestamp) {
 
 void LidarLoc::Finish() {
     relocalization_channel_.reset();
-    if (map_) {
+    if (map_ && update_map_thread_.joinable()) {
         LOG(INFO) << "event=LOC_MAP_SAVING 正在保存地图";
         update_map_quit_ = true;
         update_map_thread_.join();

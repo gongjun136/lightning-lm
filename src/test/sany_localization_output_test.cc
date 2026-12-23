@@ -44,6 +44,13 @@ void TestMatchFailureGraceGate() {
         g.SetMaxLidarMatchAge(0.5);
         g.ObserveLidarMatch(true, 0.1, t0);
     };
+    {
+        Gate g(5); fresh(g);
+        Require(!g.TrackingReadyForDtc(9.0, t0 + ms(50)), "旧匹配不能通过自检");
+        Require(!g.TrackingReadyForDtc(0.1, t0 + ms(501)), "单调时钟过期必须被检测");
+        Require(g.PoseOutputsEnabled(0.2, t0 + ms(100)), "自检读取不能改变门控锁存或传感器水位");
+        Require(g.TrackingReadyForDtc(0.2, t0 + ms(100)), "新鲜匹配可以通过自检");
+    }
     {   // One rejection, then recovery; pose outputs stay closed during the rejection.
         Gate g(5); fresh(g);
         Require(g.PoseOutputsEnabled(0.1, t0), "grace: accepted match opens outputs");

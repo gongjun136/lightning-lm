@@ -83,6 +83,8 @@ class LocalizationPublicationGate {
     void CompleteRelocalizationRequest(Clock::time_point now = Clock::now());
     loc::dtc::TrackingEvidence TrackingState(double current_sensor_stamp = 0.0,
                                            Clock::time_point now = Clock::now()) const;
+    // 心跳只读匹配许可，不推进门控时间水位和过期锁存。
+    bool TrackingReadyForDtc(double current_sensor_stamp, Clock::time_point now) const;
     bool PoseOutputsEnabled(double current_sensor_stamp = 0.0,
                             Clock::time_point now = Clock::now()) const;
     bool MapOutputsEnabled(double current_sensor_stamp = 0.0,
@@ -95,6 +97,7 @@ class LocalizationPublicationGate {
     std::size_t ConsecutiveLostFrames() const;
 
    private:
+    bool MatchExpiredLocked(double sensor_stamp, Clock::time_point now) const;
     bool MatchStaleLocked(double current_sensor_stamp, Clock::time_point now) const;
     mutable std::mutex mutex_;  ///< 保护匹配时效、连续丢帧与输出门控状态。
     std::size_t lost_frame_threshold_ = 5;  ///< 判定定位失锁所需的连续无效匹配帧数。

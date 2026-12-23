@@ -19,7 +19,7 @@ from rclpy.qos import qos_profile_sensor_data
 from rclpy.utilities import get_rmw_implementation_identifier
 from sensor_msgs.msg import PointCloud2, PointField
 from geometry_msgs.msg import PoseStamped
-from lightning.msg import VehiclePose, LocalizationStatus, FaultStatus
+from lightning.msg import VehiclePose, LocalizationStatus
 from diagnostic_monitor_interfaces.msg import NodeHeartbeat
 from cgi430_interfaces import msg as ci
 import yaml
@@ -66,7 +66,7 @@ def main():
     subscriptions = []
     for typ, topic in [(VehiclePose, '/localization/pose_vel'),
                        (PoseStamped, '/slamPoseRaw_topic'), (LocalizationStatus, '/localization/loc_status'),
-                       (FaultStatus, '/localization/fault_status'), (NodeHeartbeat, '/diagnostics/heartbeat/lightning_slam'),
+                       (NodeHeartbeat, '/diagnostics/heartbeat/lightning_slam'),
                        (PointCloud2, '/LidarDataInv'), (PointCloud2, '/LidarDataInL')]:
         subscriptions.append(node.create_subscription(typ, topic, lambda m, t=topic: data[t].append(m), qos_profile_sensor_data))
     definitions = [
@@ -144,6 +144,8 @@ def main():
         (out/'observed.yaml').write_text(yaml.safe_dump({k:len(v) for k,v in data.items()}))
         assert len(data['/localization/pose_vel']) >= 10, 'no accepted navigation'
         assert node.count_publishers('/PosRes') == 0, 'deprecated publisher still active'
+        assert node.count_publishers('/localization/fault_status') == 0
+        assert node.count_publishers('/localization/ins_reference/fault_status') == 0
         pose = data['/localization/pose_vel'][-1]
         assert max(abs(pose.x), abs(pose.y), abs(pose.z), abs(pose.yaw)) < 1e-6
         assert abs(pose.speed+2) < 1e-6, 'reverse speed sign'
@@ -166,7 +168,8 @@ def main():
             assert len(data['/localization/pose_vel']) == n, f'published in invalid status {bad}'
             assert clouds == (len(data['/LidarDataInv']), len(data['/LidarDataInL'])), 'published cloud across quality loss'
             assert data['/localization/loc_status'][-1].status == LocalizationStatus.STATUS_FAIL
-            assert data['/localization/fault_status'][-1].level == FaultStatus.LEVEL_P0
+            assert node.count_publishers('/localization/fault_status') == 0
+            assert data['/diagnostics/heartbeat/lightning_slam'][-1].state == 4
             for _ in range(2):
                 cycle()
             assert len(data['/localization/pose_vel']) == n, 'recovered before three new valid solutions'

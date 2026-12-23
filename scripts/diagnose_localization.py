@@ -609,6 +609,19 @@ def collect_input_timing(store, event):
         store['lost_by_topic'][topic] = max(store['lost_by_topic'].get(topic, 0), event['events_lost'])
 
 
+def runtime_dtc_record(line, source):
+    """只解读本次心跳的四条新增自报，不推断引擎确认或整车动作。"""
+    row = fields(line)
+    codes = {'self_check': '0x20490385', 'map_failed': '0x104A797E',
+             'coverage_missing': '0x30811814', 'match_timeout': '0x20480321'}
+    checks = {'map_ready': '地图', 'tracking_ok': '激光匹配', 'pose_fresh': '位姿输出'}
+    if any(row.get(k) not in (0, 1) for k in (*codes, *checks)):
+        return None
+    return dict(active=sorted(code for key, code in codes.items() if row[key]),
+                not_ready=[label for key, label in checks.items() if not row[key]],
+                match_limit_ms=row.get('match_limit_ms'), source=source)
+
+
 def record_trajectory_event(config, line, source):
     """Keep cumulative queue loss separate from sampled disk error messages."""
     line = line.partition(' detail=')[0]
@@ -719,6 +732,10 @@ def log_rows(path, budget, warnings, reference=None, context=None,
                                     'angle_age_s', 'steering_age_s',
                                     'background_matches', 'background_tests', 'background_gain_m',
                                     'ndt_points', 'accepted') if k in observed}
+                if 'event=LOC_RUNTIME_DTC ' in line and has_event(line, 'LOC_RUNTIME_DTC'):
+                    record = runtime_dtc_record(line, f'{path}:byte={offset}')
+                    if record:
+                        config['_runtime_dtc'] = record
                 modern = 'SAFETY_DIAGNOSTIC' in line
                 if '_DISK_BUDGET' in line:
                     for code, label in (('INCIDENT_DISK_BUDGET', '事件'),
@@ -2072,6 +2089,7 @@ def analyze(path, process, selection, warnings, log_mb=32, bag_mb=128):
                 match_snapshots=snapshots,
                 static_hold=static_hold_report(context),
                 relocalization_acceptance=relocalization_acceptance_report(context),
+                runtime_dtc=logged_limits.get('_runtime_dtc'),
                 output_schedule=dict(logged_limits.get('_output_schedule', {})),
                 loc_livox_point_time_scale=logged_limits.get('_loc_livox_point_time_scale'),
                 lio_point_budget_policy=dict(logged_limits.get('_lio_point_budget_policy', {})),
@@ -2118,6 +2136,11 @@ def render(report, color=False, all_events=False):
         p = report['process']
         lines.append(f'定位: PID {p["pid"]}, 线程名 {p["comm"]}, exe={p["exe"]}')
     lines.append(f'检查器调度: {report.get("scheduling", {})}')
+    if report.get('runtime_dtc'):
+        evidence = report['runtime_dtc']
+        lines.append('新增自诊断四项最后一条记录  ' + (', '.join(evidence['active']) or '未报故障') +
+                     '  未就绪项 ' + ('、'.join(evidence['not_ready']) or '无') +
+                     '  记录位置 ' + evidence['source'])
     if report.get('implement_echo'):
         lines.append('作业装置回波过滤（抽样） ' + str(report['implement_echo']))
     if report.get('tracking_affinity'):

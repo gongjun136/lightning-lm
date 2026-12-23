@@ -28,7 +28,7 @@ def outputs(filename):
     if mode!='rear_axle':
         raise ValueError('未知 INS 输出参考点，请声明 device_output 或 rear_axle')
     return ['/slamPoseRaw_topic','/localization/pose_vel','/localization/loc_status',
-            '/localization/fault_status','/localization/ins_diagnostics',
+            '/localization/ins_diagnostics',
             '/diagnostics/heartbeat/lightning_slam']
 
 if __name__=='__main__':

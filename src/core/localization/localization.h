@@ -29,6 +29,7 @@ class PangolinWindow;
 
 namespace loc {
 
+namespace dtc { class RuntimeDtc; }
 class LidarLoc;
 class PGO;
 
@@ -94,6 +95,7 @@ class Localization {
     struct Options {
         Options() {}
 
+        std::shared_ptr<dtc::RuntimeDtc> runtime_dtc;
         std::chrono::milliseconds output_min_interval_{0};  ///< 仅限制在线输出线程，传感器与 PGO 不降频。
         bool online_mode_ = false;  ///< true 启动异步处理队列，false 在调用线程同步处理。
         bool with_ui_ = false;      ///< 是否创建 Pangolin 窗口；Init() 从 system.with_ui 读取。

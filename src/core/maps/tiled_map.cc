@@ -7,6 +7,8 @@
 #include "io/file_io.h"
 
 #include <limits>
+#include <cmath>
+#include <algorithm>
 #include <pcl/io/pcd_io.h>
 #include <opencv2/opencv.hpp>
 
@@ -93,7 +95,7 @@ void TiledMap::SaveToBin(bool only_dynamic) {
     }
 }
 
-bool TiledMap::LoadMapIndex() {
+bool TiledMap::LoadMapIndex(bool validate_static) {
     // 阶段 1：打开索引并准备容器。
     std::ifstream fin(options_.map_path_ + "/index.txt");
     if (!fin) {
@@ -111,9 +113,16 @@ bool TiledMap::LoadMapIndex() {
     UL lock2(dynamic_data_mutex_);
 
     // 阶段 2：解析索引并预载点云。
-    while (!fin.eof()) {
-        std::string line;
-        std::getline(fin, line);
+    std::size_t line_no = 0;
+    const auto reject = [&](const char* reason) {
+        LOG(ERROR) << "event=MAP_INDEX_LOAD_FAILED 地图索引加载失败 path=" << options_.map_path_
+                   << " line=" << line_no << " reason=" << reason;
+        return false;
+    };
+    std::string line;
+    while (std::getline(fin, line)) {
+        ++line_no;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
 
         if (line.empty()) {
             continue;
@@ -124,12 +133,14 @@ bool TiledMap::LoadMapIndex() {
 
         if (first_line) {
             // 读地图原点
-            ss >> origin_[0] >> origin_[1] >> origin_[2];
+            if (!(ss >> origin_[0] >> origin_[1] >> origin_[2]) || !origin_.allFinite() ||
+                (validate_static && !(ss >> std::ws).eof())) return reject("invalid_origin");
             first_line = false;
             continue;
         }
 
         if (line == "# functional points") {
+            if (validate_static && reading_fp) return reject("duplicate_section");
             reading_fp = true;
             continue;
         }
@@ -137,20 +148,29 @@ bool TiledMap::LoadMapIndex() {
         if (reading_fp) {
             /// 读功能点
             std::string name;
-            double data[7];
+            double data[7]{};
             ss >> name;
             for (int i = 0; i < 7; ++i) {
-                ss >> data[i];
+                if (!(ss >> data[i]) || !std::isfinite(data[i])) return reject("invalid_pose");
             }
 
-            func_points_.emplace_back(name,
-                                      SE3(Quatd(data[6], data[3], data[4], data[5]), Vec3d(data[0], data[1], data[2])));
+            if (validate_static && Vec3d(data[0], data[1], data[2]).cwiseAbs().maxCoeff() > 1e8)
+                return reject("invalid_pose_range");
+            const Quatd rotation(data[6], data[3], data[4], data[5]);
+            if (rotation.norm() < 1e-9 || !std::isfinite(rotation.norm()) ||
+                (validate_static && !(ss >> std::ws).eof())) return reject("invalid_rotation");
+            func_points_.emplace_back(name, SE3(rotation, Vec3d(data[0], data[1], data[2])));
         } else {
             /// 读地图区块
             int id;
             Vec2i grid;
             std::string path;
-            ss >> id >> grid[0] >> grid[1] >> path;
+            if (!(ss >> id >> grid[0] >> grid[1])) return reject("invalid_tile");
+            if (validate_static && (!(ss >> path) || id < 0 || id == std::numeric_limits<int>::max() ||
+                                    grid.cast<double>().cwiseAbs().maxCoeff() > 1e8 ||
+                                    id_to_grid_.count(id) || static_chunks_.count(grid))) {
+                return reject("invalid_or_duplicate_tile");
+            }
 
             // 将path改为yaml中配置的路径
             path = options_.map_path_ + "/" + std::to_string(id) + ".pcd";
@@ -158,7 +178,12 @@ bool TiledMap::LoadMapIndex() {
             // Static point clouds are read during index loading, before active-tile selection.
             // [map-tile-index-preload]
             auto ck = std::make_shared<MapChunk>(id, grid, path);
-            ck->LoadCloud();
+            const bool read_ok = ck->LoadCloud();
+            if (validate_static && (!read_ok || ck->cloud_->empty() ||
+                std::any_of(ck->cloud_->begin(), ck->cloud_->end(), [](const auto& p) {
+                    // NaN、Inf 或越界坐标不能进入后续的整数体素索引。
+                    return !(std::abs(p.x) <= 1e8f && std::abs(p.y) <= 1e8f && std::abs(p.z) <= 1e8f);
+                }))) return reject("invalid_static_cloud");
             static_chunks_.emplace(grid, ck);
             id_to_grid_.emplace(id, grid);
             // [map-tile-index-preload]
@@ -185,6 +210,7 @@ bool TiledMap::LoadMapIndex() {
         }
     }
 
+    if (validate_static && (fin.bad() || first_line || static_chunks_.empty())) return reject("empty_or_unreadable");
     LOG(INFO) << "event=MAP_CHUNKS_LOADED 地图块加载完成 count=" << static_chunks_.size() << ", fps: " << func_points_.size();
 
     fin.close();
@@ -241,7 +267,55 @@ void TiledMap::ClearMap() {
     UL lock2(dynamic_data_mutex_);
     static_chunks_.clear();
     dynamic_chunks_.clear();
+    loaded_chunks_.clear();
+    id_to_grid_.clear();
+    func_points_.clear();
+    expected_static_grids_.clear();
+    last_expected_grid_.reset();
+    last_tracking_grid_.reset();
+    last_load_grid_set_ = false;
     origin_.setZero();
+}
+
+bool TiledMap::ExpectStaticPoint(const Vec2f& point) {
+    if (!point.allFinite() || point.cwiseAbs().maxCoeff() * options_.inv_chunk_size_ > 1e8) return false;
+    const Vec2i grid = Pos2Grid(point);
+    if (!last_expected_grid_ || *last_expected_grid_ != grid) {
+        expected_static_grids_.insert(grid);
+        last_expected_grid_ = grid;
+    }
+    return true;
+}
+
+std::optional<bool> TiledMap::CheckTrackingCoverage(const SE3& pose) {
+    const Vec2d xy = pose.translation().head<2>();
+    if (!xy.allFinite() || xy.cwiseAbs().maxCoeff() * options_.inv_chunk_size_ > 1e8) return std::nullopt;
+    const Vec2i center = Pos2Grid(xy);
+    if (last_tracking_grid_ && *last_tracking_grid_ == center) return std::nullopt;
+    last_tracking_grid_ = center;
+    // 只检查此次跟踪所需的静态块。卸载滞回保留的远处块无法证明当前区域有图。
+    bool any = false;
+    UL lock(static_data_mutex_);
+    const int radius = options_.load_map_size_;
+    // 异常大的半径不应触发巨量空格查询，最多遍历一次预期集合。
+    if (radius > 0 && static_cast<std::size_t>(radius) > expected_static_grids_.size() / radius) {
+        for (const auto& grid : expected_static_grids_) {
+            if ((grid - center).cwiseAbs().sum() > radius) continue;
+            any = true;
+            if (!loaded_chunks_.count(grid)) return false;
+        }
+        return any;
+    }
+    for (int dx = -radius; dx <= radius; ++dx) {
+        const int span = radius - std::abs(dx);
+        for (int dy = -span; dy <= span; ++dy) {
+            const Vec2i grid = center + Vec2i(dx, dy);
+            if (!expected_static_grids_.count(grid)) continue;
+            any = true;
+            if (!loaded_chunks_.count(grid)) return false;
+        }
+    }
+    return any;
 }
 
 void TiledMap::AddStaticCloud(CloudPtr cloud) {

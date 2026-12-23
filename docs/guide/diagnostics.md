@@ -23,6 +23,8 @@
 
 先记录配置、提交、地图版本、输入时间和实际发布结果，再用 @ref online_localization_flow "在线定位流程" 定位边界。公式对应模块仍从 @ref guide_lio "LIO" 和 @ref guide_localization "地图定位" 回查，故障专题保存运行证据与方法。
 
+新增四项定位自报在状态变化时记录 `event=LOC_RUNTIME_DTC`。查看 `map_ready`、`tracking_ok`、`pose_fresh` 可区分自检未就绪的原因。诊断工具显示扫描范围内的最后一条变化记录。完整活动数组以实际收到的心跳为准，整车确认情况需查诊断引擎。见 @ref dtc_delivery "DTC 与安全状态接口交付"。
+
 **Safety 上报与排查留痕**：`diagnostics.safety_fault_reporting_enabled: false` 将 Safety.runstate 的所有非零故障上报置为 0（当前为 2、4、-9）；`heartbeat.active_fault` 独立保留，其他消费者行为需分别验证。默认 reporting 为 true。开关仅在 LocSystem 初始化时读取，修改后须重启定位进程；实际生效配置保存在本次 `run/config.yaml`。
 
 `SAFETY_DIAGNOSTIC` 独立于上报开关及 `radar_time_sync_shadow_enabled`，可对照 `raw_runstate`、`selected_runstate`、`published_runstate` 和 `suppressed`。协方差无效或位姿不可观测时 sigma 记为 NaN，并提供有效性标志；旧 `SAFETY_TIME_SYNC_SHADOW` 保留兼容。新日志需要相应版本，尚未部署到 Orin。

@@ -152,6 +152,8 @@ if(BUILD_TESTING)
         COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/scripts/test_radar_input_diagnostics.py)
     add_test(NAME localization_log_language_test
         COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/scripts/test_localization_log_events.py)
+    add_test(NAME localization_interface_progress_test
+        COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/scripts/test_check_runtime_interfaces.py)
     add_test(NAME diagnostic_contract_test
         COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/scripts/check_diagnostic_contract.py)
     if(NOT CMAKE_CROSSCOMPILING)
@@ -301,6 +303,9 @@ if(BUILD_TESTING)
     add_executable(map_frame_test test/map_frame_test.cc)
     target_link_libraries(map_frame_test ${PROJECT_NAME}.libs ${third_party_libs})
 
+    add_executable(map_dtc_test test/map_dtc_test.cc)
+    target_link_libraries(map_dtc_test ${PROJECT_NAME}.libs ${third_party_libs})
+    add_test(NAME map_dtc_test COMMAND $<TARGET_FILE:map_dtc_test>)
     add_executable(map_manifest_test test/map_manifest_test.cc)
     target_link_libraries(map_manifest_test ${PROJECT_NAME}.libs ${third_party_libs})
 

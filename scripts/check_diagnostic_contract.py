@@ -9,7 +9,19 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / 'scripts/diagnose_contract.json'
 SOURCES = (
+    'src/core/localization/runtime_dtc.h',
+    'src/core/localization/global_relocalizer.h',
+    'src/core/localization/btc_relocalizer.cc',
+    'src/core/maps/tiled_map.cc',
+    'src/core/maps/tiled_map.h',
+    'src/core/maps/tiled_map_chunk.cc',
+    'src/core/maps/tiled_map_chunk.h',
+    'src/utils/functional_safety_heartbeat.cc',
+    'src/utils/functional_safety_heartbeat.h',
+    'scripts/deploy/wheel_launcher.py',
+    'scripts/check_runtime_interfaces.py',
     'src/app/run_loc_online.cc',
+    'src/app/export_map_manifest.cc',
     'src/utils/compute_budget.cc',
     'src/utils/compute_budget.h',
     'src/utils/thread_scheduling.cc',

@@ -100,6 +100,7 @@ BtcRelocalizer::BtcRelocalizer() : manager_(descriptor_config_) {}
 
 bool BtcRelocalizer::Init(const std::string& config_path, const std::string& map_path,
                           const SE3& T_imu_lidar) {
+    loading_database_ = false;
     ready_ = false;
     entries_.clear();
     query_frames_.clear();
@@ -118,6 +119,7 @@ bool BtcRelocalizer::Init(const std::string& config_path, const std::string& map
         map_frame::Metadata package_metadata;
         if (export_options.normalize_start_ground_z &&
             !map_frame::LoadMetadata(map_path, package_metadata, map_frame_error)) {
+            loading_database_ = true;
             LOG(ERROR) << "event=BTC_FRAME_INVALID BTC 地图坐标系无效 detail=" << map_frame_error;
             return false;
         }
@@ -130,6 +132,7 @@ bool BtcRelocalizer::Init(const std::string& config_path, const std::string& map
             ReadOr<std::string>(config, "database_subdirectory", options_.database_subdirectory);
         options_.min_btc_score = ReadOr<double>(config, "min_btc_score", options_.min_btc_score);
 
+        loading_database_ = true;
         const std::filesystem::path database_directory =
             std::filesystem::path(map_path) / options_.database_subdirectory;
         const std::filesystem::path manifest_path = database_directory / "database.yaml";
@@ -162,6 +165,7 @@ bool BtcRelocalizer::Init(const std::string& config_path, const std::string& map
             }
         }
         // [relocalization-btc-map-frame-gate]
+        loading_database_ = false;
         if (config && config["query_submap_sizes"]) {
             options_.query_submap_sizes = config["query_submap_sizes"].as<std::vector<int>>();
         } else {
@@ -198,7 +202,9 @@ bool BtcRelocalizer::Init(const std::string& config_path, const std::string& map
         }
 
         descriptor_config_ = ConfigSetting{};
+        loading_database_ = true;
         ReadDescriptorConfig(manifest["descriptor"], descriptor_config_);
+        loading_database_ = false;
         descriptor_config_.candidate_num_ =
             ReadOr<int>(config, "search_candidate_count", descriptor_config_.candidate_num_);
         descriptor_config_.candidate_min_votes_ = ReadOr<int>(
@@ -220,6 +226,7 @@ bool BtcRelocalizer::Init(const std::string& config_path, const std::string& map
         }
         manager_ = STDescManager(descriptor_config_);
 
+        loading_database_ = true;
         const YAML::Node yaml_entries = manifest["entries"];
         if (!yaml_entries || !yaml_entries.IsSequence() || yaml_entries.size() == 0) {
             LOG(ERROR) << "event=BTC_DATABASE_EMPTY BTC 重定位数据库为空 path=" << manifest_path;
@@ -257,6 +264,7 @@ bool BtcRelocalizer::Init(const std::string& config_path, const std::string& map
         manager_.config_setting_.skip_near_num_ = -1;
 
         ready_ = !entries_.empty();
+        loading_database_ = !ready_;
         LOG(INFO) << "event=BTC_DATABASE_LOADED BTC 重定位数据库加载完成 entries=" << entries_.size()
                   << ", max_query_submap_size=" << options_.query_submap_size
                   << ", query_stride=" << options_.query_stride

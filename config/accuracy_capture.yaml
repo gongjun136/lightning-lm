@@ -95,7 +95,6 @@ capture:
     - /slamPoseRaw_topic
     - /localization/pose_vel
     - /localization/loc_status
-    - /localization/fault_status
     - /localization/pipeline_diagnostics
     - /diagnostics/heartbeat/lightning_slam
     - /slamState_topic

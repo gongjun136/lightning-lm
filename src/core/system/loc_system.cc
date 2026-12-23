@@ -92,6 +92,17 @@ LocSystem::~LocSystem() {
     Finish();
 }
 
+bool LocSystem::HoldMapFaultUntilShutdown() {
+    if (!runtime_dtc_) return false;
+    runtime_dtc_->MarkMapFailed();
+    heartbeat_->SetState(functional_safety::NodeState::kFault);
+    LOG(ERROR) << "event=LOC_MAP_FAULT_STANDBY 地图不可用，持续上报 0x104A797E，修复后请重新启动定位";
+    // 不接入传感器，不启动定位执行器，也不自动切图或重试。
+    while (rclcpp::ok()) rclcpp::sleep_for(std::chrono::milliseconds(200));
+    heartbeat_->Stop();
+    return false;
+}
+
 bool LocSystem::Init(const std::string &yaml_path, const std::string &map_path_override) {
     // 阶段 1：重置状态并创建算法对象。
     finished_ = false;
@@ -106,8 +117,51 @@ bool LocSystem::Init(const std::string &yaml_path, const std::string &map_path_o
     last_localization_stamp_ = 0.0;
     last_published_pose_stamp_ = 0.0;
     localization_ever_good_ = false;
+    const YAML::Node root = YAML::LoadFile(yaml_path);
+    const YAML::Node diagnostic = root["diagnostics"];
+    const bool sany = root["common"] && root["common"]["dataset"].as<std::string>("") == "sany";
+    node_ = std::make_shared<rclcpp::Node>("lightning_slam");
+    try {
+        auto config = LoadHeartbeatConfig(*node_);
+        if (sany || options_.map_fault_only || (diagnostic && diagnostic["tracking_match_timeout_ms"])) {
+            const int limit_ms = diagnostic ? diagnostic["tracking_match_timeout_ms"].as<int>(100) : 100;
+            const double output_limit = diagnostic ? diagnostic["output_timeout_sec"].as<double>(0.5) : 0.5;
+            if (limit_ms <= 0 || !std::isfinite(output_limit) || output_limit <= 0 || output_limit >= std::chrono::duration<double>(std::chrono::steady_clock::duration::max()).count()) {
+                throw std::invalid_argument("激光匹配或输出超时门限无效");
+            }
+            using Clock = loc::dtc::RuntimeDtc::Clock;
+            runtime_dtc_ = std::make_shared<loc::dtc::RuntimeDtc>(
+                Clock::now(), std::chrono::milliseconds(limit_ms),
+                std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(output_limit)));
+            if (options_.map_fault_only) runtime_dtc_->MarkMapFailed();
+            // 不在匹配线程、Safety 回调或健康定时器上等待。心跳只取内存快照。
+            config.append_runtime_faults = [this, limit_ms, last = ~0u](std::vector<std::uint32_t>& codes) mutable {
+                const auto now = Clock::now();
+                const bool tracking = publication_gate_.TrackingReadyForDtc(last_localization_stamp_.load(), now);
+                const auto report = runtime_dtc_->Evaluate(tracking, now);
+                report.AppendTo(codes);
+                const unsigned state = report.Mask() | (report.map_ready << 4) |
+                                       (report.tracking_ok << 5) | (report.pose_fresh << 6);
+                if (state != last) {
+                    last = state;
+                    LOG(INFO) << "event=LOC_RUNTIME_DTC 定位自诊断状态变化 self_check=" << report.self_check
+                              << " map_failed=" << report.map_failed << " coverage_missing=" << report.coverage_missing
+                              << " match_timeout=" << report.match_timeout << " map_ready=" << report.map_ready
+                              << " tracking_ok=" << report.tracking_ok << " pose_fresh=" << report.pose_fresh
+                              << " match_limit_ms=" << limit_ms;
+                }
+            };
+        }
+        heartbeat_ = std::make_unique<functional_safety::HeartbeatPublisher>(*node_, std::move(config));
+    } catch (const std::exception& error) {
+        LOG(ERROR) << "event=LOC_HEARTBEAT_CONFIG_INVALID 功能安全心跳配置无效 detail=" << error.what();
+        return false;
+    }
+    if (options_.map_fault_only) return HoldMapFaultUntilShutdown();
+
     // [loc-system-init-online-object]
     loc::Localization::Options opt;
+    opt.runtime_dtc = runtime_dtc_;
     opt.online_mode_ = true;
     next_pose_publish_ = next_tf_publish_ = {};
     // 显式调试时保留内部高频轨迹，仅在 ROS 发布前限频。正常运行直接合并待发结果。
@@ -118,7 +172,6 @@ bool LocSystem::Init(const std::string &yaml_path, const std::string &map_path_o
     // 阶段 2：加载地图与输出配置。
     YAML_IO yaml(yaml_path);
 
-    const YAML::Node root = YAML::LoadFile(yaml_path);
     if (root["system"] && root["system"]["pub_tf"]) {
         options_.pub_tf_ = root["system"]["pub_tf"].as<bool>();
     }
@@ -136,19 +189,19 @@ bool LocSystem::Init(const std::string &yaml_path, const std::string &map_path_o
     // 输出坐标与固定变换以地图包清单为依据，避免与当前地图使用不同的坐标约定。
     if (!map_manifest::LoadOutputConfig(map_path, map_output, fixed_transform_error)) {
         LOG(ERROR) << "event=LOC_MAP_CONFIG_REJECTED 地图输出配置被拒绝 detail=" << fixed_transform_error;
-        return false;
+        return HoldMapFaultUntilShutdown();
     }
     YAML::Node output_root;
     output_root["output"] = map_output;
     map_frame_ = map_output["map_frame"].as<std::string>();
     if (!sany_output::LoadFixedMapTransform(output_root, fixed_map_transform_, fixed_transform_error)) {
         LOG(ERROR) << "event=LOC_MAP_FRAME_INVALID 地图坐标变换无效 detail=" << fixed_transform_error;
-        return false;
+        return HoldMapFaultUntilShutdown();
     }
     if (fixed_map_transform_.enabled && fixed_map_transform_.target_frame != map_frame_) {
         LOG(ERROR) << "event=LOC_CONFIG_INVALID output.fixed_map_transform.target_frame 必须与 output.map_frame 一致 ("
                    << map_frame_ << ")";
-        return false;
+        return HoldMapFaultUntilShutdown();
     }
     LOG(INFO) << "MAP_MANIFEST loaded=" << map_path << "/" << map_manifest::kFilename
               << " fixed_map_transform=" << fixed_map_transform_.enabled;
@@ -227,24 +280,16 @@ bool LocSystem::Init(const std::string &yaml_path, const std::string &map_path_o
     telemetry_ = std::make_unique<sany_output::LocalizationTelemetryState>(
         static_cast<std::size_t>(lost_frame_threshold));
 
-    // 阶段 3：创建节点并初始化算法。
-    // 心跳与算法后台线程在此启动；ROS 订阅和定时器回调由后续 Spin() 调度。
-    LOG(INFO) << "event=LOC_NODE_CREATING 在线模式，正在创建 ROS 2 节点";
-    node_ = std::make_shared<rclcpp::Node>("lightning_slam");
-    try {
-        heartbeat_ = std::make_unique<functional_safety::HeartbeatPublisher>(
-            *node_, LoadHeartbeatConfig(*node_));
-    } catch (const std::exception& error) {
-        LOG(ERROR) << "event=LOC_HEARTBEAT_CONFIG_INVALID 功能安全心跳配置无效 detail=" << error.what();
-        return false;
-    }
-
+    // 阶段 3：初始化算法。地图读取失败后只保留故障心跳。
     if (!loc_->Init(yaml_path, map_path)) {
+        if (runtime_dtc_ && runtime_dtc_->MapFailed()) return HoldMapFaultUntilShutdown();
         LOG(ERROR) << "event=LOC_INIT_FAILED 在线定位初始化失败";
         heartbeat_->SetState(functional_safety::NodeState::kFault);
         heartbeat_->PublishNow();
         return false;
     }
+
+    if (runtime_dtc_) runtime_dtc_->MarkMapReady();
 
     // 阶段 4：建立诊断与 Safety 通道。
     loc_->SetMotionLever(primary_lidar_position_in_body_);
@@ -256,7 +301,6 @@ bool LocSystem::Init(const std::string &yaml_path, const std::string &map_path_o
             using Kind = diagnostics::IncidentRecorder::Kind;
             incident_pose_ = incident_recorder_->Register<lightning::msg::VehiclePose>("/localization/pose_vel", Kind::kOutput);
             incident_pipeline_ = incident_recorder_->Register<lightning::msg::PipelineDiagnostics>("/localization/pipeline_diagnostics", Kind::kDiagnostic);
-            incident_fault_ = incident_recorder_->Register<lightning::msg::FaultStatus>("/localization/fault_status", Kind::kDiagnostic);
             incident_status_ = incident_recorder_->Register<lightning::msg::LocalizationStatus>("/localization/loc_status", Kind::kDiagnostic);
             incident_heartbeat_ = incident_recorder_->Register<diagnostic_monitor_interfaces::msg::NodeHeartbeat>(
                 node_->get_parameter("functional_safety.heartbeat_topic").as_string(), Kind::kDiagnostic);
@@ -617,8 +661,6 @@ bool LocSystem::Init(const std::string &yaml_path, const std::string &map_path_o
     map_cloud_pub_ = node_->create_publisher<sensor_msgs::msg::PointCloud2>("/LidarDataInL", cloud_qos);
     const auto health_qos = rclcpp::QoS(rclcpp::KeepLast(10)).best_effort().durability_volatile();
     const auto path_qos = rclcpp::QoS(rclcpp::KeepLast(1)).best_effort().durability_volatile();
-    fault_status_pub_ =
-        node_->create_publisher<lightning::msg::FaultStatus>("/localization/fault_status", health_qos);
     loc_status_pub_ =
         node_->create_publisher<lightning::msg::LocalizationStatus>("/localization/loc_status", health_qos);
     pipeline_diagnostics_pub_ = node_->create_publisher<lightning::msg::PipelineDiagnostics>(
@@ -695,6 +737,7 @@ void LocSystem::SetInitPose(const SE3 &pose) {
     {
         std::lock_guard<std::mutex> publish_lock(pose_publish_mutex_);
         const bool runtime_relocalization = publication_gate_.ObserveRelocalizationRequested();
+        if (runtime_dtc_) runtime_dtc_->ObservePose(false, loc::dtc::Clock::now());
         if (telemetry_) {
             telemetry_->Start();
             if (runtime_relocalization)
@@ -1009,6 +1052,13 @@ void LocSystem::PublishLocalizationResult(const loc::LocalizationResult& result)
         // [dtc-business-work-progress]
         if (incident_recorder_) incident_recorder_->PublishBegin();
         vehicle_pose_pub_->publish(vehicle_pose);
+        if (runtime_dtc_) {
+            const bool valid = std::isfinite(vehicle_pose.x) && std::isfinite(vehicle_pose.y) &&
+                std::isfinite(vehicle_pose.z) && std::isfinite(vehicle_pose.roll) &&
+                std::isfinite(vehicle_pose.pitch) && std::isfinite(vehicle_pose.yaw) &&
+                std::isfinite(vehicle_pose.speed) && vehicle_pose.comm_header.stamp_us != 0;
+            runtime_dtc_->ObservePose(valid, loc::dtc::Clock::now());
+        }
         if (incident_recorder_) {
             incident_recorder_->PublishEnd();
             incident_recorder_->Capture(incident_pose_, std::make_shared<lightning::msg::VehiclePose>(vehicle_pose), sizeof(vehicle_pose) + 256);
@@ -1104,6 +1154,10 @@ void LocSystem::PublishProcessedCloud(const CloudPtr& cloud, const loc::Localiza
             sany_output::LocalizationPublicationGate::Clock::now(), result.status_,
             result.lidar_match_stamp_, result.lidar_match_started_steady_ns_, result.transient_match_rejection_);
         // [output-observe-lidar-match]
+        if (runtime_dtc_ && match_updated) {
+            const auto now = loc::dtc::Clock::now();
+            if (!publication_gate_.TrackingReadyForDtc(result.timestamp_, now)) runtime_dtc_->ObservePose(false, now);
+        }
         if (telemetry_) {
             if (match_updated)
                 telemetry_->ObserveLocalization(result.status_, publication_gate_.ConsecutiveLostFrames());
@@ -1193,7 +1247,7 @@ void LocSystem::PublishProcessedCloud(const CloudPtr& cloud, const loc::Localiza
 void LocSystem::PublishHealthStatus() {
     LogInputTiming();
     // 阶段 1：采集输入统计。
-    if (!node_ || !telemetry_ || !fault_status_pub_ || !loc_status_pub_ || !pipeline_diagnostics_pub_) return;
+    if (!node_ || !telemetry_ || !loc_status_pub_ || !pipeline_diagnostics_pub_) return;
     const builtin_interfaces::msg::Time stamp = node_->now();
 
     lightning::msg::PipelineDiagnostics diagnostics;
@@ -1250,11 +1304,6 @@ void LocSystem::PublishHealthStatus() {
     const bool lidar_match_stale = publication_gate_.LidarMatchStale(latest_input_sensor_stamp, sampled_at);
     telemetry_->ObserveLocalizationStale(lidar_match_stale);
     auto fault_status = telemetry_->MakeFaultStatus(stamp);
-    fault_status.comm_header.source_id = heartbeat_->NodeId();
-    fault_status.comm_header.seq =
-        functional_safety::HeartbeatPublisher::Advance(fault_status_comm_seq_);
-    fault_status.comm_header.stamp_us =
-        functional_safety::HeartbeatPublisher::UnixMicrosecondsNow();
     const auto localization_status = telemetry_->MakeLocalizationStatus(stamp);
     const bool map_outputs_enabled = publication_gate_.MapOutputsEnabled(latest_input_sensor_stamp, sampled_at);
     const bool pose_enabled = publication_gate_.PoseOutputsEnabled(latest_input_sensor_stamp, sampled_at);
@@ -1276,10 +1325,8 @@ void LocSystem::PublishHealthStatus() {
     // [dtc-heartbeat-state-from-work]
     publish_lock.unlock();
 
-    fault_status_pub_->publish(fault_status);
     loc_status_pub_->publish(localization_status);
     if (incident_recorder_) {
-        incident_recorder_->Capture(incident_fault_, std::make_shared<lightning::msg::FaultStatus>(fault_status), sizeof(fault_status) + 4096);
         incident_recorder_->Capture(incident_status_, std::make_shared<lightning::msg::LocalizationStatus>(localization_status), sizeof(localization_status) + 4096);
     }
     // 阶段 3：汇总队列和定位状态。

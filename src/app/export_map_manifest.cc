@@ -21,6 +21,7 @@ DEFINE_string(apply_to_config, "", "validate and replace only the map-output blo
 int main(int argc, char** argv) {
     google::InitGoogleLogging(argv[0]);
     gflags::ParseCommandLineFlags(&argc, &argv, true);
+    bool writing_config = false;
     try {
         namespace fs = std::filesystem;
         namespace manifest = lightning::map_manifest;
@@ -30,6 +31,7 @@ int main(int argc, char** argv) {
             YAML::Node output;
             if (!manifest::LoadOutputConfig(FLAGS_map, output, error)) throw std::runtime_error(error);
             if (!FLAGS_apply_to_config.empty()) {
+                writing_config = true;
                 YAML::Node config = YAML::LoadFile(FLAGS_apply_to_config);
                 config["output"]["map_frame"] = output["map_frame"];
                 config["output"]["fixed_map_transform"] = output["fixed_map_transform"];
@@ -96,6 +98,10 @@ int main(int argc, char** argv) {
         std::cout << (fs::path(FLAGS_map) / manifest::kFilename) << '\n';
         return 0;
     } catch (const std::exception& e) {
+        if (writing_config) {
+            std::cerr << "运行配置快照更新失败 " << e.what() << '\n';
+            return 3;
+        }
         std::cerr << "Map manifest rejected: " << e.what() << '\n';
         return 2;
     }

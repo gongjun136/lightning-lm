@@ -97,8 +97,6 @@ class OfflineLocalizationPublisher {
                 rclcpp::QoS(rclcpp::KeepLast(10)).best_effort().durability_volatile();
             const auto path_qos =
                 rclcpp::QoS(rclcpp::KeepLast(1)).best_effort().durability_volatile();
-            fault_status_pub_ = node_->create_publisher<lightning::msg::FaultStatus>(
-                "/localization/fault_status", health_qos);
             loc_status_pub_ = node_->create_publisher<lightning::msg::LocalizationStatus>(
                 "/localization/loc_status", health_qos);
             path_pub_ = node_->create_publisher<nav_msgs::msg::Path>("/localization/path", path_qos);
@@ -147,18 +145,10 @@ class OfflineLocalizationPublisher {
         const builtin_interfaces::msg::Time stamp = rclcpp::Time(
             static_cast<std::int64_t>(std::llround(sensor_time * 1e9)));
         if (telemetry_.OfflineHealthPublishDue(sensor_time)) {
-            auto fault = telemetry_.MakeFaultStatus(stamp);
-            fault.comm_header.source_id = kLocalizationSourceId;
-            fault.comm_header.seq = ++fault_status_comm_seq_;
-            fault.comm_header.stamp_us =
-                lightning::functional_safety::HeartbeatPublisher::UnixMicrosecondsNow();
             const auto status = telemetry_.MakeLocalizationStatus(stamp);
-            if (fault_status_pub_) fault_status_pub_->publish(fault);
             if (loc_status_pub_) loc_status_pub_->publish(status);
             if (bag_writer_) {
-                const rclcpp::Time ros_stamp(stamp);
-                bag_writer_->write(fault, "/localization/fault_status", ros_stamp);
-                bag_writer_->write(status, "/localization/loc_status", ros_stamp);
+                bag_writer_->write(status, "/localization/loc_status", rclcpp::Time(stamp));
             }
         }
         if (telemetry_.OfflinePathPublishDue(sensor_time)) {
@@ -201,7 +191,6 @@ class OfflineLocalizationPublisher {
     rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr pose_pub_;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr inv_cloud_pub_;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr map_cloud_pub_;
-    rclcpp::Publisher<lightning::msg::FaultStatus>::SharedPtr fault_status_pub_;
     rclcpp::Publisher<lightning::msg::LocalizationStatus>::SharedPtr loc_status_pub_;
     rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr path_pub_;
     std::string map_frame_;
@@ -211,7 +200,6 @@ class OfflineLocalizationPublisher {
     lightning::sany_output::FrameDecimator map_cloud_decimator_;
     lightning::sany_output::LocalizationTelemetryState telemetry_;
     std::uint32_t pose_vel_comm_seq_ = 0;
-    std::uint32_t fault_status_comm_seq_ = 0;
     std::unique_ptr<rosbag2_cpp::Writer> bag_writer_;
 };
 

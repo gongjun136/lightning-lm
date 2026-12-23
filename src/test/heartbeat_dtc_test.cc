@@ -1,5 +1,6 @@
 #include "utils/functional_safety_heartbeat.h"
 #include "utils/localization_dtc_reporting.h"
+#include "core/localization/runtime_dtc.h"
 #include <stdexcept>
 #include <iostream>
 
@@ -7,7 +8,48 @@ using lightning::functional_safety::HeartbeatConfig;
 using lightning::functional_safety::HeartbeatPublisher;
 using Message = diagnostic_monitor_interfaces::msg::NodeHeartbeat;
 
+using namespace std::chrono_literals;
+using lightning::loc::dtc::RuntimeDtc;
+
+void TestRuntimeBoundaries() {
+    using Time = RuntimeDtc::Time;
+    const auto require = [](bool ok, const char* why) { if (!ok) throw std::runtime_error(why); };
+    RuntimeDtc m(Time{}, 100ms, 500ms);
+    require(m.Evaluate(false, Time{} + 120s - 1ns).Mask() == 0, "启动宽限被缩短");
+    require(m.Evaluate(false, Time{} + 120s).Mask() == 1, "未就绪满两分钟应当自报");
+    m.MarkMapReady();
+    require(m.Evaluate(true, Time{} + 121s).self_check, "没有位姿不能恢复");
+    m.ObservePose(true, Time{} + 121s);
+    require(m.Evaluate(true, Time{} + 121500ms).Mask() == 0, "有效输出应当立即恢复");
+    require(m.Evaluate(true, Time{} + 121500ms + 1ns).self_check, "过期位姿不能续期");
+    m.ObservePose(true, Time{} + 122s);
+    require(m.Evaluate(false, Time{} + 122s).self_check, "匹配关闭应立即自报");
+    require(m.Evaluate(true, Time{} + 122100ms).self_check, "不能复用失效前的位姿");
+    m.ObservePose(false, Time{} + 122110ms);
+    require(m.Evaluate(true, Time{} + 122120ms).self_check, "无效位姿不能恢复");
+    m.ObservePose(true, Time{} + 122130ms);
+    require(!m.Evaluate(true, Time{} + 122130ms).self_check, "新位姿恢复");
+    RuntimeDtc failed(Time{}, 100ms, 500ms);
+    failed.MarkMapFailed();
+    require(failed.Evaluate(false, Time{}).Mask() == 2, "地图加载失败应立即自报");
+    require(failed.Evaluate(false, Time{} + 120s).Mask() == 3, "地图与启动超时应共存");
+    RuntimeDtc t(Time{}, 80ms, 500ms);
+    t.BeginMatch(Time{});
+    require(!t.Evaluate(false, Time{} + 80ms).match_timeout, "等于门限不是超时");
+    require(t.Evaluate(false, Time{} + 80ms + 1ns).match_timeout, "任务阻塞也要自报");
+    t.EndMatch(Time{} + 90ms);
+    require(t.Evaluate(false, Time{} + 60s).match_timeout, "空闲不能恢复");
+    t.BeginMatch(Time{} + 60s);
+    require(t.Evaluate(false, Time{} + 60010ms).match_timeout, "任务启动不能恢复");
+    t.EndMatch(Time{} + 60080ms);
+    require(!t.Evaluate(false, Time{} + 120s).match_timeout, "按时完成才恢复");
+    t.BeginMatch(Time{} + 121s);
+    t.EndMatch(Time{} + 121090ms);
+    require(t.Evaluate(false, Time{} + 122s).match_timeout, "两次采样间完成的慢任务不能漏记");
+}
+
 int main(int argc, char** argv) {
+    TestRuntimeBoundaries();
     rclcpp::init(argc, argv);
     auto node = std::make_shared<rclcpp::Node>("heartbeat_dtc_test");
     Message latest;
@@ -17,6 +59,11 @@ int main(int argc, char** argv) {
     HeartbeatConfig config;
     config.node_id = 6;
     config.topic = "/test/heartbeat_dtc";
+    RuntimeDtc runtime(RuntimeDtc::Time{}, 100ms, 500ms);
+    auto sampled_at = RuntimeDtc::Time{};
+    config.append_runtime_faults = [&](std::vector<uint32_t>& codes) {
+        runtime.Evaluate(true, sampled_at).AppendTo(codes);
+    };
     HeartbeatPublisher publisher(*node, config);
     publisher.Stop(); // Deterministic manual publications through the production serializer.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -129,7 +176,27 @@ int main(int argc, char** argv) {
     updating.store(false);
     updater.join();
     if (!coherent) throw std::runtime_error("concurrent update exposed a partial fault batch");
+    // 让两个原有检查真实失败，再叠加地图、自检、匹配超时，核验订阅端收到完整数组。
+    publisher.UpdateFaults({}, {kConsistency, kUncertainty});
+    feed(2040, 8.04, true);
+    runtime.MarkMapReady();
+    runtime.ObservePose(true, sampled_at);
+    runtime.BeginMatch(sampled_at);
+    sampled_at += 100ms;
+    check({kConsistency, kUncertainty}, 1);
+    sampled_at += 1ms;
+    check({kMatchTimeout, kConsistency, kUncertainty}, 1);
+    runtime.EndMatch(sampled_at);
+    runtime.ObserveCoverage(false);
+    check({kMatchTimeout, kSelfCheck, kConsistency, kMapCoverage, kUncertainty}, 1);
+    runtime.BeginMatch(sampled_at);
+    runtime.EndMatch(sampled_at += 30ms);
+    runtime.ObserveCoverage(true); // 车辆移回有图区域不能替代修复、重载。
+    check({kSelfCheck, kConsistency, kMapCoverage, kUncertainty}, 1);
+    feed(2060, 8.06);
+    check({kSelfCheck, kConsistency, kMapCoverage}, 1);
     HeartbeatConfig restart_config = config;
+    restart_config.append_runtime_faults = {};
     restart_config.topic = "/test/restarted_heartbeat_dtc";
     HeartbeatPublisher restarted(*node, restart_config);
     restarted.Stop();

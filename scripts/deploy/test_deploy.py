@@ -115,6 +115,25 @@ class DeployTests(unittest.TestCase):
         res = self.invoke(self.root / 'bin/diagnose_loc.sh', *ARGS, SANY_VEHICLE_CONFIG='/missing')
         self.assertEqual(json.loads(res.stdout)['args'], list(ARGS))
 
+    def test_selected_map_failure_reaches_the_locked_lidar_entry(self):
+        for path in (self.map / '尚未到场', self.map):
+            with self.subTest(path=path):
+                if path == self.map:
+                    (path / 'map_manifest.yaml').unlink()
+                res = self.invoke(self.launch, SANY_MAP_PATH=str(path))
+                result = json.loads(res.stdout.strip().splitlines()[-1])
+                self.assertEqual(result['name'], 'run_sany_lidar_loc.sh')
+                self.assertEqual(result['env']['SANY_MAP_PATH'], str(path))
+
+    def test_invalid_selection_does_not_start_fault_heartbeat(self):
+        escaped = self.ws / 'maps' / 'external'
+        escaped.symlink_to(self.home)
+        for path in ('relative', self.ws / 'maps', self.ws / 'maps_other' / 'missing',
+                     escaped / 'missing', self.ws / 'maps' / '..' / 'other'):
+            with self.subTest(path=path):
+                res = self.invoke(self.launch, ok=False, SANY_MAP_PATH=str(path))
+                self.assertIn('SANY_MAP_PATH', res.stderr)
+
     def test_duplicate_skips_even_if_different_outputs(self):
         lock = launcher.app_lock()
         self.assertIsNotNone(lock)
@@ -128,6 +147,8 @@ class DeployTests(unittest.TestCase):
         proc.mkdir()
         (proc / 'exe').symlink_to('/another/install/run_loc_online')
         (proc / 'cmdline').write_bytes(b'run_loc_online\0--config=abc')
+        self.assertEqual(launcher.running(self.home), '123')
+        (proc / 'cmdline').write_bytes(b'run_loc_online\0--map_fault_only=true')
         self.assertEqual(launcher.running(self.home), '123')
         (proc / 'cmdline').write_bytes(b'run_loc_online\0--worker')
         self.assertIsNone(launcher.running(self.home))

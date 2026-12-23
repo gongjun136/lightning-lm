@@ -243,7 +243,7 @@ PGO 的高频结果进入容量 1 的输出队列。live output callback 用独�
 
 - 位姿：`/slamPoseRaw_topic`、`/localization/pose_vel`，以及可选 TF。
 - 点云：`/LidarDataInv`、`/LidarDataInL`。
-- 健康与可观测性：`/localization/fault_status`、`/localization/loc_status`、`/localization/pipeline_diagnostics`、`/localization/debug_message`、`/localization/path`。
+- 健康与可观测性：`/diagnostics/heartbeat/lightning_slam`、`/localization/loc_status`、`/localization/pipeline_diagnostics`、`/localization/debug_message`、`/localization/path`。
 - 100 ms 健康 timer 与 2 s path timer。
 
 publication gate 综合“是否曾有 GOOD 结果”、连续失配、LiDAR 匹配新鲜度和时间戳等条件，决定 map frame 输出是否继续发布。当前位姿许可要求连续失败数为零，第一次拒绝的地图匹配就可能使业务位姿停发；不能把 `lost_frame_threshold` 当作允许继续发布若干失败帧的宽限。因此看到 LIO/DR 内部仍运行，并不意味着外部 map 定位输出一定被放行。继续核对 @ref output_gate_reading "发布入口与许可条件"，再看 @ref output_pose_reading "后轴参考点转换"。

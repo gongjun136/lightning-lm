@@ -64,12 +64,6 @@
   reliability: best_effort
   durability: volatile
 
-/localization/fault_status:
-  history: keep_last
-  depth: 100
-  reliability: best_effort
-  durability: volatile
-
 /localization/loc_status:
   history: keep_last
   depth: 100

@@ -18,6 +18,18 @@ import check_diagnostic_contract as contract
 
 
 class DiagnosisTest(unittest.TestCase):
+    def test_runtime_dtc_simultaneous_and_recovery(self):
+        event = ('event=LOC_RUNTIME_DTC 定位自诊断状态变化 self_check=1 map_failed=0 '
+                 'coverage_missing=1 match_timeout=1 map_ready=0 tracking_ok=1 pose_fresh=0 match_limit_ms=100')
+        self.log.write_text(event + '\n')
+        evidence = d.log_rows(self.log, d.MIB, [])[1]['_runtime_dtc']
+        self.assertEqual(evidence['active'], ['0x20480321', '0x20490385', '0x30811814'])
+        self.assertEqual(evidence['not_ready'], ['地图', '位姿输出'])
+        self.log.write_text(event + '\n' + event.replace('match_timeout=1', 'match_timeout=0') + '\n')
+        self.assertEqual(d.log_rows(self.log, d.MIB, [])[1]['_runtime_dtc']['active'],
+                         ['0x20490385', '0x30811814'])
+        self.assertIsNone(d.runtime_dtc_record('self_check=1 map_failed=0', 'incomplete'))
+
     def test_map_overlap_switch_controls_diagnostic_attribution(self):
         original = ('rejection_reason=map_gravity map_checked=1 map_points=100 '
                     'map_overlap=0.59 map_min_overlap=0.6 map_inside_xy=1 map_min_inside_xy=0.9 '

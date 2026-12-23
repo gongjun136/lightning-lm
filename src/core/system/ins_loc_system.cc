@@ -66,7 +66,7 @@ struct InsLocSystem::Impl {
     rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr pose_pub;  ///< 发布后轴位姿 PoseStamped。
     rclcpp::Publisher<lightning::msg::VehiclePose>::SharedPtr vehicle_pub;  ///< 发布车辆位姿与速度。
     rclcpp::Publisher<lightning::msg::LocalizationStatus>::SharedPtr status_pub;  ///< 发布定位运行状态。
-    rclcpp::Publisher<lightning::msg::FaultStatus>::SharedPtr fault_pub;  ///< 发布导航质量失效的故障状态。
+    rclcpp::Publisher<lightning::msg::FaultStatus>::SharedPtr reference_fault_pub;  ///< 仅设备输出点参考分支发布。
     rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr path_pub;  ///< 发布后轴可视化轨迹。
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr diagnostic_pub;  ///< 发布 INS 导航质量与点云处理诊断。
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr inv_pub /**< 发布后轴坐标系下的投影点云。 */, map_pub /**< 发布地图坐标系下的投影点云。 */;
@@ -341,13 +341,15 @@ struct InsLocSystem::Impl {
         status_pub->publish(s);
         // [ins-health-status]
         // 阶段 2：发布故障与诊断快照。
-        lightning::msg::FaultStatus f;
-        f.header=s.header; f.comm_header.source_id=heartbeat ? heartbeat->NodeId() : 0;
-        f.comm_header.seq=functional_safety::HeartbeatPublisher::Advance(fault_seq);
-        f.comm_header.stamp_us=functional_safety::HeartbeatPublisher::UnixMicrosecondsNow();
-        f.level=gate->Good() ? f.LEVEL_NO_FAULT : f.LEVEL_P0;
-        f.fault_type=gate->Good() ? 0 : 2; f.description=gate->Good() ? "" : "ins_only: "+reason;
-        fault_pub->publish(f);
+        if (reference_fault_pub) {
+            lightning::msg::FaultStatus f;
+            f.header=s.header; f.comm_header.source_id=heartbeat ? heartbeat->NodeId() : 0;
+            f.comm_header.seq=functional_safety::HeartbeatPublisher::Advance(fault_seq);
+            f.comm_header.stamp_us=functional_safety::HeartbeatPublisher::UnixMicrosecondsNow();
+            f.level=gate->Good() ? f.LEVEL_NO_FAULT : f.LEVEL_P0;
+            f.fault_type=gate->Good() ? 0 : 2; f.description=gate->Good() ? "" : "ins_only: "+reason;
+            reference_fault_pub->publish(f);
+        }
         std_msgs::msg::String diagnostic;
         diagnostic.data="mode=ins_only output_reference="+output_reference+" point_id="+point_id+
                         " output_reference_confirmed="+std::to_string(reference_confirmed)+
@@ -515,7 +517,10 @@ bool InsLocSystem::Init(const std::string& yaml, const std::string& published_tu
         x.pose_pub=x.node->create_publisher<geometry_msgs::msg::PoseStamped>(x.rear_output ? "/slamPoseRaw_topic" : prefix+"/pose",qos);
         if (x.rear_output) x.vehicle_pub=x.node->create_publisher<lightning::msg::VehiclePose>("/localization/pose_vel",qos);
         x.status_pub=x.node->create_publisher<lightning::msg::LocalizationStatus>(prefix+(x.rear_output ? "/loc_status" : "/status"),rclcpp::QoS(10).best_effort());
-        x.fault_pub=x.node->create_publisher<lightning::msg::FaultStatus>(prefix+"/fault_status",rclcpp::QoS(10).best_effort());
+        if (!x.rear_output) {
+            x.reference_fault_pub=x.node->create_publisher<lightning::msg::FaultStatus>(
+                "/localization/ins_reference/fault_status",rclcpp::QoS(10).best_effort());
+        }
         x.path_pub=x.node->create_publisher<nav_msgs::msg::Path>(prefix+"/path",rclcpp::QoS(1).best_effort());
         x.diagnostic_pub=x.node->create_publisher<std_msgs::msg::String>(prefix+(x.rear_output ? "/ins_diagnostics" : "/diagnostics"),rclcpp::QoS(10).best_effort());
         if (x.rear_output) {

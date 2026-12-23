@@ -1,5 +1,6 @@
 #include "utils/functional_safety_heartbeat.h"
 
+#include <algorithm>
 #include <random>
 #include <stdexcept>
 #include <utility>
@@ -63,6 +64,12 @@ void HeartbeatPublisher::PublishNow() {
     {
       std::lock_guard<std::mutex> lock(fault_mutex_);
       message.active_fault.assign(active_faults_.begin(), active_faults_.end());
+    }
+    if (config_.append_runtime_faults) {
+        auto& codes = message.active_fault;
+        config_.append_runtime_faults(codes);
+        std::sort(codes.begin(), codes.end());
+        codes.erase(std::unique(codes.begin(), codes.end()), codes.end());
     }
     publisher_->publish(message);
     if (observer_) {

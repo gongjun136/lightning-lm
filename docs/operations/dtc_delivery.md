@@ -135,8 +135,23 @@ LIO 共享工作线程等待及两核调度对照方案见 [动态联调 LIO 调
 
 对外 DTC 统一通过 diagnostic_monitor_interfaces/msg/NodeHeartbeat.active_fault 上报。
 使用 workspace.repos 固定的 common_msgs 既有定义，不增加公共字段。
-定位 ID 6 的 /diagnostics/heartbeat/lightning_slam 负责
-0x30811813（一致性异常）、0x40450198（不确定度超限）；
+SANY 激光定位使用节点 ID 6。每帧 @c /diagnostics/heartbeat/lightning_slam 都带排序去重的完整活动码数组。多项并发时逐项保留，恢复一项只撤销该项。
+
+| 定位自报码 | 触发依据 | 撤销依据 |
+|---|---|---|
+| 0x20490385 自检失败 | 启动满 120 秒仍未就绪，或首次就绪后地图、匹配或有效位姿输出失效 | 地图有效，匹配门控已开，已发布新的有效位姿且未过期 |
+| 0x104A797E 地图获取失败 | 已指定的任务地图缺失、校验失败、必要数据为空或索引构建失败 | 修复原图或指定获准地图后人工重启，重新加载并校验 |
+| 0x30811814 必需地图数据缺失 | 正常跟踪位置的加载范围内，应有静态块缺失或没有任何预期块 | 修复后人工重启并重新核验，移回有图区域不能清除 |
+| 0x20480321 激光匹配超时 | 正常跟踪单帧配准超过 diagnostics.tracking_match_timeout_ms，试验值 100 ms | 后续一次配准在门限内完成，等待输入和全局重定位不提供恢复证据 |
+| 0x30811813 位姿一致性异常 | 平移或航向残差越界 | 对应检查给出有效通过证据 |
+| 0x40450198 不确定度超限 | 有效协方差导出的标准差越界 | 新的有效检查通过 |
+
+自检使用现有位姿新鲜度门限，默认 0.5 秒。启动的 120 秒仅用于自检码，原 Safety 启动保护和业务位姿门控保持原判据。整车侧负责自主状态、跨 boot_id 的重启识别和安全动作。地图预检失败时只保留故障心跳，work_seq 不推进，不发位姿，不自动重试。
+
+全局点云加载时登记预期格。正常跟踪按本帧匹配初值所在格检查曼哈顿半径 2 内的静态块，同格复用结果。天然空格、动态块、重定位候选和规划轨迹不参与判定。覆盖检测和匹配计时都不在热路径上读文件。
+
+定位只报源端状态，功能安全侧负责确认和恢复计时。自检和缺图分别按 200 ms、500 ms 配置确认和恢复，地图获取失败按 1 s、2 s 配置。超时 P2 的 100 ms 是任务耗时门限。定位不自报 0x605100BE，也不启用暂缓的 0x20480322。心跳仅表达采样时仍活跃的故障。
+
 四台雷达各自在自己的心跳 active_fault 上报自身九类当前设备 DTC：
 前 /diagnostics/heartbeat/livox_front（ID 7）、后 livox_rear（ID 12）、
 左 livox_left（ID 8）、右 livox_right（ID 9），均使用 /diagnostics/heartbeat/ 前缀。
@@ -158,8 +173,7 @@ physical_condition：0 UNKNOWN，1 PASS，2 FAIL；保留检测序号、证据�
 已移除独立聚合进程和 /internal/diagnostics/livox_dtc；
 旧 diagnostics.internal_radar_topic、radar_source_id 与聚合器配置不再使用。
 升级须同步主从驱动和定位，并停止旧聚合进程；使用新的安装目录以避开残留旧可执行文件。
-现有 /localization/fault_status 留作兼容遥测，统一诊断节点只消费心跳 DTC，
-不得把内部观测或兼容状态再次接入故障确认/动作链路。
+/localization/fault_status 已停止发布。联调前，诊断引擎需停用旧话题监控 0x605100B2，核对 /localization/pose_vel 的 0x6051000C 避免重复。位姿按有效结果发布，20 ms 是最小间隔。以 comm_header.source_id、seq、stamp_us 和采样时间联合核验有效新消息，不能靠重复旧位姿维持通讯。
 
 活动集合是进程内状态，不跨重启持久化。启动 UNKNOWN 不生成虚构故障码；
 空集合不能证明检测已完成或系统健康。boot_id 改变后的历史故障保持及就绪判定仍由
@@ -183,7 +197,7 @@ Topic 拼写 throstle 保留；接收端订阅 Safety 并读取 runstate。
 控制该兼容接口的故障上报，默认及缺省值为 `true`。设为 `false` 并重启定位节点后，
 @ref lightning::LocSystem::PublishSafety() 始终以 50 Hz 发布 `runstate=0`，
 包括启动 UNKNOWN、定位失锁、超时及雷达故障；时间戳仍正常更新。
-该开关只覆盖 Safety 输出，不改变源 DTC、心跳或 `/localization/fault_status`。
+该开关只覆盖 Safety 输出，不改变源 DTC 或心跳。
 开关为 `true` 时，v7 使用本文开头的优先级：确认失锁 `-9`，雷达输入组帧故障及恢复确认期 `2`，其余启动、质量或输出降级按对应规则给 `4` 或 `-9`，其他情况为 `0`。运动一致性 UNKNOWN 本身不单独触发 4；不确定度 UNKNOWN 和此前尚未恢复的明确故障仍参与判定。旧版有限证据判断见 @ref dtc_unknown_and_cpu_20261020，为历史记录。
 
 以下设备 DTC 组合行为是 v5 及更早策略的历史说明；v7 继续保留设备 DTC 和严格判定作为对照，对外 Safety 的 2 不再由设备 DTC 直接决定：

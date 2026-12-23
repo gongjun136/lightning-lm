@@ -196,6 +196,7 @@ def main():
                       f'ROS steady median={median_hz:.1f} Hz, header median={header_hz:.1f} Hz', flush=True)
                 assert 45 <= median_hz <= 55 and 43 <= average_hz <= 57, (median_hz, average_hz)
                 assert not snapshots, 'legacy localization DTC must not be published'
+                assert node.count_publishers('/localization/fault_status') == 0
                 assert node.count_publishers('/diagnostics/source_dtc/localization') == 0
                 assert node.count_subscribers('/internal/diagnostics/livox_dtc') == 0, 'Safety must not depend on the retired aggregator'
                 assert node.count_publishers('/diagnostics/heartbeat/livox_dtc') == 0
@@ -231,7 +232,7 @@ def main():
                          for line in log_text.splitlines() if 'SAFETY_DIAGNOSTIC ' in line]
                 assert audit, 'fault audit must be present independently of reporting and shadow switches'
                 assert {int(row['raw_runstate']) for row in audit} == {4, -9 if args.continuous_radar_input else 2}, 'retain distinct radar-input and localization-startup diagnoses'
-                assert all(row.get('policy_version') == 'localization-dtc-v8-yaw-native-imu' for row in audit)
+                assert all(row.get('policy_version') == 'localization-dtc-v9-match-grace' for row in audit)
                 assert all(row.get('radar_frame_observation_point') == 'raw_input_grouping' for row in audit)
                 if args.continuous_radar_input:
                     assert inputs_sent and any(row.get('lidar_frame_seen') == '1' for row in audit)
@@ -286,9 +287,9 @@ def main():
                         # Pre-trigger history may precede the first Safety tick;
                         # such an unobserved default row carries no policy yet.
                         if int(row['raw']) in (2, 4):
-                            assert row['policy_version'] == 'localization-dtc-v8-yaw-native-imu', row
+                            assert row['policy_version'] == 'localization-dtc-v9-match-grace', row
                         else:
-                            assert row['policy_version'] in ('', 'localization-dtc-v8-yaw-native-imu'), row
+                            assert row['policy_version'] in ('', 'localization-dtc-v9-match-grace'), row
                         assert all(key in row for key in ('lidar_frame_started', 'lidar_frame_seen',
                                    'lidar_frame_warning', 'lidar_frame_fault', 'lidar_frame_age_sec',
                                    'lidar_frame_recovery_count')), row

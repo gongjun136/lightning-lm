@@ -43,6 +43,7 @@ class PangolinWindow;
 namespace lightning::loc {
 
 class RelocalizationChannel;
+namespace dtc { class RuntimeDtc; }
 
 /**
  * @brief 管理激光点云的地图定位、跟踪与重定位。
@@ -90,6 +91,7 @@ class LidarLoc {
         // float filter_intensity_max_ = 100.0;
 
         // 地图配置
+        std::shared_ptr<dtc::RuntimeDtc> runtime_dtc;  ///< 仅在线定位主进程注入。
         TiledMap::Options map_option_ = TiledMap::Options();  ///< 分块地图加载和动态图层配置。
 
         // 动态图层更新相关
@@ -297,7 +299,8 @@ class LidarLoc {
      * @see @ref loc_read_acceptance "局部配准通过后还要验证什么"
      */
     bool Localize(SE3& pose, double& confidence, CloudPtr input, CloudPtr output, bool use_rough_res = false,
-                  const CloudPtr& tracking_source = nullptr, std::size_t degraded_ndt_limit = 0);
+                  const CloudPtr& tracking_source = nullptr, std::size_t degraded_ndt_limit = 0,
+                  dtc::RuntimeDtc* match_dtc = nullptr);
 
     /// 设置可选显示窗口。
     void SetUI(std::shared_ptr<ui::PangolinWindow> ui) { ui_ = ui; }

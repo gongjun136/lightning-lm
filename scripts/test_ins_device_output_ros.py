@@ -13,7 +13,7 @@ import time
 import rclpy
 from rclpy.qos import qos_profile_sensor_data
 from geometry_msgs.msg import PoseStamped
-from lightning.msg import LocalizationStatus
+from lightning.msg import FaultStatus, LocalizationStatus
 from std_msgs.msg import String
 from tf2_msgs.msg import TFMessage
 from cgi430_interfaces import msg as ci
@@ -46,6 +46,7 @@ def main():
                                               qos_profile_sensor_data)
                      for typ, topic in [(PoseStamped, '/localization/ins_reference/pose'),
                                         (LocalizationStatus, '/localization/ins_reference/status'),
+                                        (FaultStatus, '/localization/ins_reference/fault_status'),
                                         (String, '/localization/ins_reference/diagnostics'), (TFMessage, '/tf')]]
     definitions = [
         (ci.Latitude, 'position/latitude', dict(latitude_deg=0.)),
@@ -128,6 +129,7 @@ def main():
         assert len(poses) > count, 'reference failed to recover'
         spin(.7)
         assert data['/localization/ins_reference/status'][-1].status == LocalizationStatus.STATUS_FAIL
+        assert data['/localization/ins_reference/fault_status'][-1].level == FaultStatus.LEVEL_P0
     finally:
         process.send_signal(signal.SIGINT) if process.poll() is None else None
         process.wait(timeout=15)

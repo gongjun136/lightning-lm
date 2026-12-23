@@ -272,6 +272,7 @@ bool SolidRelocalizer::BuildDatabase(const std::string& config_path,
 bool SolidRelocalizer::Init(const std::string& config_path,
                             const std::string& map_path,
                             const SE3& T_imu_lidar) {
+    loading_database_ = false;
     ready_ = false;
     entries_.clear();
     ResetQuery();
@@ -404,6 +405,7 @@ bool SolidRelocalizer::Init(const std::string& config_path,
             return false;
         }
 
+        loading_database_ = true;
         const std::filesystem::path database_directory =
             std::filesystem::path(map_path) / options_.database_subdirectory;
         const std::filesystem::path manifest_path = database_directory / "database.yaml";
@@ -415,6 +417,7 @@ bool SolidRelocalizer::Init(const std::string& config_path,
         map_frame::ExportOptions export_options;
         std::string map_frame_error;
         if (!map_frame::ReadExportOptions(root, export_options, map_frame_error)) {
+            loading_database_ = false;
             LOG(ERROR) << "event=SOLID_FRAME_INVALID SOLiD 地图坐标系无效 detail=" << map_frame_error;
             return false;
         }
@@ -464,6 +467,7 @@ bool SolidRelocalizer::Init(const std::string& config_path,
                 nullptr, nullptr});
         }
         ready_ = !entries_.empty();
+        loading_database_ = !ready_;
         LOG(INFO) << "event=SOLID_DATABASE_LOADED SOLiD 重定位数据库加载完成 entries=" << entries_.size()
                   << ", query_sizes=" << options_.query_submap_sizes.front() << ".."
                   << options_.query_submap_sizes.back()

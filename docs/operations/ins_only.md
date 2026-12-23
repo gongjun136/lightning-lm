@@ -122,7 +122,7 @@
 
 浮点状态 5、固定但未定向状态 8、纯惯导状态 3、卫导模式均不发布有效位姿。任何异常立即复位恢复计数并清空姿态插值历史；没有 DR 降级。位姿在回调检查中停止；50 ms 健康定时器检测静默并发布对应分支的状态。主机单调时钟另外监视断流，因此暂停 `/clock` 也不会永久保持 GOOD。时钟回退后不会倒序发布；应恢复正确时钟或重启本模式。
 
-状态初始化为 INITIALIZING，通过恢复后 GOOD，首次发布后的失效为 FAIL；故障状态不可用时 P0、`fault_type=2`。`device_output` 使用 `/localization/ins_reference/` 下的隔离状态，`rear_axle` 沿用 `/localization/loc_status` 与原故障接口。心跳与业务序列、日志故障检测的时机见 @ref ins_output_validity_reading "输出有效性导读"。该节点使用单线程 ROS 回调，后轴分支的点云处理耗时可能增加门控通知延迟；Orin 上需测量实际调度和最大延迟。
+状态初始化为 INITIALIZING，通过恢复后为 GOOD，首次发布后的失效为 FAIL。`device_output` 使用 `/localization/ins_reference/` 下的隔离状态，参考源不可用时报告 P0 和 `fault_type=2`。`rear_axle` 通过 `/localization/loc_status` 和业务心跳报告状态，已停用 `/localization/fault_status`。心跳与业务序列、日志故障检测的时机见 @ref ins_output_validity_reading "输出有效性导读"。该节点使用单线程 ROS 回调，后轴分支的点云处理耗时可能增加门控通知延迟，Orin 上需测量实际调度和最大延迟。
 
 # 业务与点云输出
 
@@ -143,8 +143,8 @@
 |---|---|
 | `/slamPoseRaw_topic` | 后轴位姿 PoseStamped |
 | `/localization/pose_vel` | 后轴 ENU 位置、FLU 欧拉角（度）、带符号速度，VehiclePose 与 comm_header |
-| `/localization/loc_status`、`fault_status` | 原类型、独立于业务位姿发送 |
-| `/diagnostics/heartbeat/lightning_slam` | node_id=6，独立心跳线程 |
+| `/localization/loc_status` | 独立于业务位姿发送，导航失效后报告 FAIL |
+| `/diagnostics/heartbeat/lightning_slam` | node_id=6，独立心跳线程。已就绪后导航失效时 state=4，停发位姿期间 work_seq 保持不变 |
 | `/localization/ins_diagnostics` | `mode`、拒绝原因、点云丢弃数、待处理数 |
 | `/localization/path` | 最多 500 个历史有效位姿，GOOD 时发布 |
 | `/tf` | 可选 `<output.map_frame> -> rear_axle`，只在有效发布时更新 |

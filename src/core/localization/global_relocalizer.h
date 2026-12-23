@@ -52,10 +52,15 @@ class GlobalRelocalizer {
                       const SE3& T_imu_lidar) = 0;
     virtual void ResetQuery() = 0;
     virtual bool IsReady() const = 0;
+    /// Init 返回 false 时区分必需数据库加载失败与算法配置错误。
+    bool MapLoadFailed() const { return loading_database_; }
     virtual std::size_t DatabaseSize() const = 0;
     virtual const char* Name() const = 0;
     virtual std::optional<RelocalizationResult> AddFrame(
         const CloudPtr& cloud, const SE3& T_odom_imu, double timestamp) = 0;
+
+   protected:
+    bool loading_database_ = false;
 };
 
 }  // namespace lightning::loc

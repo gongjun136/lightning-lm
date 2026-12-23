@@ -41,6 +41,7 @@
 #include "utils/causal_trace.h"
 
 DEFINE_string(config, "./config/default.yaml", "配置文件");
+DEFINE_bool(map_fault_only, false, "地图预检失败时只发送故障心跳，等待人工退出");
 DEFINE_string(map, "", "地图目录；非空时覆盖配置中的 system.map_path");
 
 /// 运行定位的测试
@@ -120,7 +121,7 @@ int main(int argc, char** argv) {
     using namespace lightning;
 
     std::string scheduling_error;
-    if (!threading::InitializeOnlineThreadPolicy(&scheduling_error)) {
+    if (!FLAGS_map_fault_only && !threading::InitializeOnlineThreadPolicy(&scheduling_error)) {
         LOG(ERROR) << "event=LOC_SCHEDULING_FAILED 定位线程调度配置失败 detail=" << scheduling_error;
         return 2;
     }
@@ -179,6 +180,7 @@ int main(int argc, char** argv) {
         }
     }
     LocSystem::Options opt;
+    opt.map_fault_only = FLAGS_map_fault_only;
     opt.record_global_trajectory = !FLAGS_output_tum.empty();
     opt.record_internal_high_frequency_trajectory = !FLAGS_output_high_frequency_tum.empty();
     if (!FLAGS_incident_dir.empty()) opt.incident_directory = std::filesystem::absolute(FLAGS_incident_dir).string();
@@ -187,6 +189,7 @@ int main(int argc, char** argv) {
     LocSystem loc(opt);
 
     if (!loc.Init(FLAGS_config, FLAGS_map)) {
+        if (!rclcpp::ok()) return 0;  // 地图故障待机期间人工退出。
         LOG(ERROR) << "event=LOC_INIT_FAILED 定位初始化失败";
         return -1;
     }

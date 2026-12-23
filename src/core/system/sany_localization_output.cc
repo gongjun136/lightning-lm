@@ -407,13 +407,24 @@ bool LocalizationPublicationGate::MatchStaleLocked(double current_sensor_stamp,
     if (std::isfinite(current_sensor_stamp)) {
         latest_sensor_stamp_ = std::max(latest_sensor_stamp_, current_sensor_stamp);
     }
-    const bool stale = has_valid_match_ && max_lidar_match_age_sec_ > 0.0 &&
-        ((latest_sensor_stamp_ > 0.0 && last_valid_lidar_match_stamp_ > 0.0 &&
-          latest_sensor_stamp_ - last_valid_lidar_match_stamp_ > max_lidar_match_age_sec_) ||
+    if (MatchExpiredLocked(latest_sensor_stamp_, now)) stale_latched_ = true;
+    return stale_latched_;
+}
+
+bool LocalizationPublicationGate::MatchExpiredLocked(double sensor_stamp, Clock::time_point now) const {
+    return has_valid_match_ && max_lidar_match_age_sec_ > 0.0 &&
+        ((sensor_stamp > 0.0 && last_valid_lidar_match_stamp_ > 0.0 &&
+          sensor_stamp - last_valid_lidar_match_stamp_ > max_lidar_match_age_sec_) ||
          std::chrono::duration<double>(now - last_valid_match_arrival_).count() >
              max_lidar_match_age_sec_);
-    if (stale) stale_latched_ = true;
-    return stale_latched_;
+}
+
+bool LocalizationPublicationGate::TrackingReadyForDtc(double current_sensor_stamp, Clock::time_point now) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const double stamp = std::isfinite(current_sensor_stamp)
+        ? std::max(latest_sensor_stamp_, current_sensor_stamp) : latest_sensor_stamp_;
+    return has_valid_match_ && !confirmed_lost_ && !relocalization_request_pending_ &&
+           consecutive_lost_frames_ == 0 && !stale_latched_ && !MatchExpiredLocked(stamp, now);
 }
 // [output-match-freshness]
 

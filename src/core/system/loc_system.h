@@ -42,6 +42,7 @@
 #include "utils/functional_safety_heartbeat.h"
 #include "utils/radar_dtc_state.h"
 #include "core/localization/localization_dtc_monitor.h"
+#include "core/localization/runtime_dtc.h"
 #include "utils/compute_profiling.h"
 #include "utils/incident_recorder.h"
 #include "utils/input_timing_monitor.h"
@@ -66,6 +67,7 @@ class Localization;
 class LocSystem {
    public:
     struct Options {
+        bool map_fault_only = false;  ///< 地图预检失败，只发送故障心跳并等待现场退出。
         bool pub_tf_ = false;  ///< 是否发布 TF，可由 YAML 的 system.pub_tf 显式启用。
         std::string incident_directory;  ///< Absolute archive root; no new ROS subscriptions.
         bool record_global_trajectory = false;
@@ -246,6 +248,8 @@ class LocSystem {
      */
     void PublishHealthStatus();
     void UpdateDtcHeartbeat();
+    bool HoldMapFaultUntilShutdown();
+    std::shared_ptr<loc::dtc::RuntimeDtc> runtime_dtc_;
     /**
      * @brief 按定位和雷达诊断及当前策略发布 Safety，并记录影子策略比较。
      * @par 主要流程
@@ -337,7 +341,6 @@ class LocSystem {
     std::atomic_bool map_outputs_enabled_last_{false};  ///< 上一次观察到的地图输出门控状态。
     std::atomic_bool localization_ever_good_{false};  ///< 定位是否曾达到有效状态，用于故障恢复诊断。
     std::atomic<std::uint32_t> pose_vel_comm_seq_{0};  ///< 位姿与速度消息的通信序列号。
-    std::atomic<std::uint32_t> fault_status_comm_seq_{0};  ///< 故障状态消息的通信序列号。
     profiling::MultiStageTimingWindow output_timing_window_{
         {"pose_transform", "message_build", "ros_publish", "diagnostic_io",
          "record_tum", "outer"}};  ///< 位姿转换、消息构建、发布和记录各阶段的耗时窗口。
@@ -352,7 +355,7 @@ class LocSystem {
     std::unique_ptr<functional_safety::HeartbeatPublisher> heartbeat_;  ///< 独立发布功能安全心跳并记录有效工作进度。
     std::unique_ptr<diagnostics::IncidentRecorder> incident_recorder_;
     int incident_pose_ = -1, incident_safety_ = -1, incident_pipeline_ = -1;
-    int incident_fault_ = -1, incident_status_ = -1;
+    int incident_status_ = -1;
     int incident_heartbeat_ = -1;
     std::unique_ptr<loc::dtc::Monitor> dtc_monitor_;
     std::unique_ptr<functional_safety::RadarDtcState> radar_dtc_state_;
@@ -380,7 +383,6 @@ class LocSystem {
     rclcpp::Publisher<lightning::msg::VehiclePose>::SharedPtr vehicle_pose_pub_ = nullptr;  ///< 发布车辆位姿与速度消息。
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr inv_cloud_pub_ = nullptr;  ///< 发布后轴坐标系下的处理后点云。
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr map_cloud_pub_ = nullptr;  ///< 发布业务地图坐标系下的处理后点云。
-    rclcpp::Publisher<lightning::msg::FaultStatus>::SharedPtr fault_status_pub_ = nullptr;  ///< 发布定位故障状态。
     rclcpp::Publisher<lightning::msg::LocalizationStatus>::SharedPtr loc_status_pub_ = nullptr;  ///< 发布定位运行状态。
     rclcpp::Publisher<lightning::msg::PipelineDiagnostics>::SharedPtr pipeline_diagnostics_pub_ = nullptr;  ///< 发布输入、队列与算法处理诊断。
     rclcpp::Publisher<lightning::msg::DebugMessage>::SharedPtr debug_message_pub_ = nullptr;  ///< 发布状态变化和异常调试事件。

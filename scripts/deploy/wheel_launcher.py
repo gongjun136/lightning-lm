@@ -85,12 +85,11 @@ def run_loc(args):
 
 
 def check_map():
-    root = Path(os.environ.get('SANY_WS', '/home/nvidia/Sany')) / 'maps'
+    # 这里只校验选图范围。地图缺失或内容损坏由持有定位锁的内层入口持续上报。
+    root = (Path(os.environ.get('SANY_WS', '/home/nvidia/Sany')) / 'maps').resolve()
     path = Path(os.environ.get('SANY_MAP_PATH', ''))
-    if not path.is_absolute() or not path.is_dir() or not path.resolve().is_relative_to(root.resolve()):
+    if not path.is_absolute() or root not in path.resolve().parents:
         raise ValueError('SANY_MAP_PATH 必须指定本车 maps 下的地图绝对路径')
-    if not (path / 'map_manifest.yaml').is_file():
-        raise ValueError('所选地图缺少 map_manifest.yaml')
 
 
 def remote(cfg):

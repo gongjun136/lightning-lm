@@ -30,6 +30,8 @@ struct HeartbeatConfig {
     std::string topic;  ///< 心跳消息发布话题。
     std::chrono::milliseconds period{100};  ///< 心跳发布周期，使用毫秒表示。
     std::size_t qos_depth = 1;  ///< 心跳发布器的 QoS 队列深度。
+    // 独立心跳线程在每次发送前采样，可检测匹配线程阻塞及 ROS 回调停滞。
+    std::function<void(std::vector<std::uint32_t>&)> append_runtime_faults;
     bool reliable = false;  ///< 是否采用可靠传输 QoS。
 };
 

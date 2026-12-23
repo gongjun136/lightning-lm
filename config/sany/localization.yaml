@@ -318,6 +318,8 @@ diagnostics:
     cooldown_seconds: 10.0
   # Bench defaults. Freeze config_version after coverage/false-alarm calibration.
   config_version: localization-dtc-v9-match-grace
+  # 仅用于正常跟踪单帧激光匹配 DTC。试验门限，不调整匹配预算或 Safety。
+  tracking_match_timeout_ms: 100
   safety_topic: /safety/throstle
   # false: always publish normal Safety.runstate=0; source DTC reporting is unchanged.
   safety_fault_reporting_enabled: true

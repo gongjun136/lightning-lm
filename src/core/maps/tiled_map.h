@@ -8,6 +8,7 @@
 #include <opencv2/core/core.hpp>
 #include <set>
 #include <map>
+#include <optional>
 #include <unordered_map>
 
 #include "common/functional_points.h"
@@ -173,9 +174,15 @@ class TiledMap {
      * 1. <b>打开索引并准备容器</b>：索引打开失败返回 false，随后清理地图并持有静态和动态图层锁。
      * 2. <b>解析索引并预载点云</b>：恢复原点、功能点和块索引；立即加载静态 PCD，按持久策略处理动态 PCD。
      * 3. <b>按需读取动态多边形</b>：禁用或缺少多边形文件时也可返回 true；读取时将顶点减去地图原点。
-     * @note 静态点云在索引读取阶段已经加载；true 不代表每行解析和每个 PCD 都已校验成功。
+     * @param validate_static 在线诊断要求存在静态块并校验索引及静态点云。
      */
-    bool LoadMapIndex();
+    bool LoadMapIndex(bool validate_static = false);
+
+    /// 在启动时遍历 global.pcd 有限点的过程中登记应有格，复用建图的坐标换算。
+    bool ExpectStaticPoint(const Vec2f& point);
+
+    /// 仅在正常跟踪时调用。首帧和跨格时返回校验结果，同格返回空，不使用候选和动态块。
+    std::optional<bool> CheckTrackingCoverage(const SE3& pose);
 
     /**
      * @brief 按当前位姿更新活动 chunk，并按策略处理远处动态图层。
@@ -355,6 +362,9 @@ class TiledMap {
 
     Vec3d origin_ = Vec3d::Zero();     ///< 地图原点。
     ChunkHashMap static_chunks_;       ///< 静态地图chunk集合。
+    std::set<Vec2i, math::less_vec<2>> expected_static_grids_;
+    std::optional<Vec2i> last_expected_grid_;
+    std::optional<Vec2i> last_tracking_grid_;
     ChunkHashMap dynamic_chunks_;      ///< 动态地图chunk集合。
     std::map<int, Vec2i> id_to_grid_;  ///< chunk ID到二维网格索引的映射。
     int chunk_id_ = 0;                 ///< chunk生成时分配的递增ID。

@@ -266,7 +266,12 @@ fi
 [[ "${wheel_speed_topic}" == /* ]] || fail "SANY_WHEEL_SPEED_TOPIC must be an absolute topic name."
 [[ "${out_root}" == /* ]] || fail "LIGHTNING_LM_OUT_ROOT must be absolute."
 [[ "${config_path}" == /* ]] || fail "LIGHTNING_LM_CONFIG must be absolute."
-[[ "$map_path" == /* && -d "$map_path" ]] || fail "SANY_MAP_PATH must be an existing absolute map directory."
+[[ "$map_path" == /* ]] || fail "SANY_MAP_PATH 必须指定地图绝对路径。"
+if [[ -n "${SANY_WS:-}" ]]; then
+  map_root="$(realpath -m -- "$SANY_WS/maps")"
+  [[ "$(realpath -m -- "$map_path")" == "$map_root/"* ]] ||
+    fail "SANY_MAP_PATH 必须位于本车 maps 目录下。"
+fi
 [[ "$SANY_LOC_LIDAR_COUNT" == 3 || "$SANY_LOC_LIDAR_COUNT" == 4 ]] || fail "SANY_LOC_LIDAR_COUNT must be 3 or 4."
 [[ "$SANY_VEHICLE_CONFIG" == /* && "$SANY_VEHICLE_CALIBRATION" == /* ]] ||
   fail "SANY_VEHICLE_CONFIG and SANY_VEHICLE_CALIBRATION must be absolute."
@@ -379,10 +384,18 @@ config_path="$(python3 "${script_dir}/resolve_sany_config.py" \
   --vehicle-calibration "${SANY_VEHICLE_CALIBRATION}" --lidar-count "${SANY_LOC_LIDAR_COUNT}" \
   --output "${run_dir}/config.yaml")" || fail "vehicle configuration resolution failed"
 # The selected map owns its output frame; shared/vehicle YAMLs cannot supply its alignment.
+map_fault_only=0
 ros2 run lightning_lm export_map_manifest --map="${map_path}" \
   --apply_to_config="${config_path}" \
-  >"${run_dir}/logs/map_manifest.log" 2>&1 ||
-  fail "map manifest validation failed; see ${run_dir}/logs/map_manifest.log"
+  >"${run_dir}/logs/map_manifest.log" 2>&1 || {
+    status=$?
+    # 工具未启动、依赖缺失等错误不能误报为地图 DTC。
+    if [[ "$status" != 2 ]] || ! grep -q '^Map manifest rejected:' "${run_dir}/logs/map_manifest.log"; then
+      echo "地图检查工具执行失败，退出码 ${status}，详见 ${run_dir}/logs/map_manifest.log" >&2
+      exit "$status"
+    fi
+    map_fault_only=1
+  }
 python3 "${script_dir}/summarize_run_config.py" \
   --config "${config_path}" --output "${run_dir}/launch_compute_config.json" \
   | tee "${run_dir}/logs/launch_compute_config.log"
@@ -449,7 +462,6 @@ if [[ "${record_bag}" == "1" ]]; then
     "${lidar_topics[@]}"
     "${record_imu_topics[@]}"
     /localization/pose_vel
-    /localization/fault_status
     /localization/loc_status
     /localization/pipeline_diagnostics
     "${safety_topic}"
@@ -493,10 +505,6 @@ snapshot_incident() {
     echo "[pipeline_diagnostics]"
     timeout 3 ros2 topic echo --once --qos-reliability best_effort \
       /localization/pipeline_diagnostics 2>&1 || true
-    echo
-    echo "[fault_status]"
-    timeout 3 ros2 topic echo --once --qos-reliability best_effort \
-      /localization/fault_status 2>&1 || true
     echo
     echo "[nodes]"
     ros2 node list 2>&1 || true
@@ -631,6 +639,46 @@ stop_children() {
 trap 'stop_children; exit 130' INT TERM
 # [sany-lidar-register-cleanup]
 
+# 两种模式共用进程组、CPU 约束、日志和退出清理。故障模式不启动传感器探针或录包。
+start_localization() {
+  local launcher=()
+  if [[ "$dual_core" == 1 ]]; then
+    launcher+=("${scope[@]}" "--property=AllowedCPUs=$cpu_affinity")
+  fi
+  if [[ -n "${cpu_affinity}" ]]; then
+    launcher+=(taskset --cpu-list "${cpu_affinity}")
+  fi
+  setsid env --default-signal=INT "${launcher[@]}" stdbuf -oL -eL "$@" \
+    >"${run_dir}/logs/run_loc_online.stdout.log" \
+    2>"${run_dir}/logs/run_loc_online.stderr.log" &
+  algorithm_pid=$!
+  child_pids+=("${algorithm_pid}")
+}
+
+if [[ "$map_fault_only" == 1 ]]; then
+  echo "地图校验失败，仅发布故障心跳。请修复地图后手动重启定位。详见 ${run_dir}/logs/map_manifest.log" >&2
+  export LIGHTNING_LM_COMPUTE_PROFILE=0 LIGHTNING_LM_CAUSAL_TRACE=0
+  unset LIGHTNING_LM_COMPUTE_PROFILE_PATH LIGHTNING_LM_CAUSAL_TRACE_PATH
+  profile_finalized=true
+  {
+    echo "started_at=$(date --iso-8601=ns)"
+    echo "run_dir=${run_dir}"
+    echo "config_path=${config_path}"
+    echo "map_path=${map_path}"
+    echo "map_fault_only=1"
+  } >"${run_dir}/run_metadata.txt"
+  start_localization ros2 run lightning_lm run_loc_online \
+    --config="${config_path}" --map="${map_path}" --map_fault_only=true
+  status=0
+  wait "$algorithm_pid" || status=$?
+  echo "map_fault_exit_code=$status" >>"${run_dir}/run_metadata.txt"
+  echo "finished_at=$(date --iso-8601=ns)" >>"${run_dir}/run_metadata.txt"
+  if ((status != 0)); then
+    echo "故障心跳进程退出，状态码 $status，详见 ${run_dir}/logs/run_loc_online.stderr.log" >&2
+  fi
+  exit "$status"
+fi
+
 if [[ "${record_bag}" == "1" ]]; then
   if [[ "${enable_can_observation}" == "1" ]]; then
     echo "Waiting for ${#lidar_topics[@]} raw LiDAR topics and ${#record_imu_topics[@]} IMU topics; CAN wheel speed is optional."
@@ -764,20 +812,8 @@ else
   echo "Running ${run_mode} mode without bag recording in ${run_dir}; Ctrl-C stops the run cleanly."
 fi
 # [sany-lidar-launch-localization]
-algorithm_launcher=()
-if [[ "$dual_core" == 1 ]]; then
-  algorithm_launcher+=("${scope[@]}" "--property=AllowedCPUs=$cpu_affinity")
-fi
-if [[ -n "${cpu_affinity}" ]]; then
-  algorithm_launcher+=(taskset --cpu-list "${cpu_affinity}")
-fi
-algorithm_launcher+=(stdbuf -oL -eL)
 set +e
-setsid "${algorithm_launcher[@]}" "${algorithm_args[@]}" \
-  >"${run_dir}/logs/run_loc_online.stdout.log" \
-  2>"${run_dir}/logs/run_loc_online.stderr.log" &
-algorithm_pid=$!
-child_pids+=("${algorithm_pid}")
+start_localization "${algorithm_args[@]}"
 # [sany-lidar-launch-localization]
 # [sany-lidar-resource-monitor]
 if [[ "${resource_profile}" == "1" ]]; then

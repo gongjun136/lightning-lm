@@ -64,6 +64,7 @@ bool Localization::Init(const std::string& yaml_path, const std::string& global_
 
     /// 激光定位
     LidarLoc::Options lidar_loc_options;
+    lidar_loc_options.runtime_dtc = options_.runtime_dtc;
     lidar_loc_options.update_dynamic_cloud_ = yaml.GetValue<bool>("lidar_loc", "update_dynamic_cloud");
     lidar_loc_options.force_2d_ = yaml.GetValue<bool>("lidar_loc", "force_2d");
     lidar_loc_options.map_option_.enable_dynamic_polygon_ = false;

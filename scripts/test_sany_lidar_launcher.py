@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
 import yaml
 
@@ -28,7 +29,8 @@ class LauncherFailureTest(unittest.TestCase):
                      aligned_map=False, record_bag=False, can=True, tf=False, imu_override=None,
                      run_mode='production', compute_profile=None, legacy_profile=False, dual_core=None, ndt=None,
                      session_dir=None, managed=False, lidar_count=None, map_override=None,
-                     missing_calibration=False, driver_layout=None):
+                     missing_calibration=False, driver_layout=None, invalid_manifest=False,
+                     missing_directory=False, interrupt_fault=False, tool_exit=0):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "setup.bash").write_text(":\n")
@@ -43,15 +45,16 @@ class LauncherFailureTest(unittest.TestCase):
                 registry["extrinsics"] = profile.pop("extrinsics")
                 (root / "vehicle_calibration.yaml").write_text(
                     yaml.safe_dump(dict(profile, VIN=vin, lidar=registry)))
-            (root / "map").mkdir()
-            (root / "map/index.txt").write_text("test index\n")
-            (root / "map/global.pcd").write_text("test geometry\n")
+            selected = root / "maps" / "site A"
+            selected.mkdir(parents=True)
+            (selected / "index.txt").write_text("test index\n")
+            (selected / "global.pcd").write_text("test geometry\n")
             if not missing_manifest:
-                subprocess.run([str(MANIFEST_TOOL), "--map=" + str(root / "map"),
+                subprocess.run([str(MANIFEST_TOOL), "--map=" + str(selected),
                                 "--status=not_required"], check=True, capture_output=True)
                 if fixed_map_transform == "1" or aligned_map:
                     # Deliberately differs from the shared Bauma transform.
-                    manifest_path = root / "map/map_manifest.yaml"
+                    manifest_path = selected / "map_manifest.yaml"
                     manifest = yaml.safe_load(manifest_path.read_text())
                     alignment = manifest["legacy_alignment"]
                     alignment.update(status="aligned", needs_transform_to_old=True,
@@ -63,18 +66,34 @@ class LauncherFailureTest(unittest.TestCase):
                     manifest["output"]["fixed_map_transform"].update(
                         enabled=True, translation_xyz=[10.0, 20.0, 30.0])
                     manifest_path.write_text(yaml.safe_dump(manifest, sort_keys=False))
+            if invalid_manifest:
+                (selected / "map_manifest.yaml").write_text("invalid: [")
+            if missing_directory:
+                selected = root / "maps" / "unavailable site"
             fake = root / "ros2"
             fake.write_text("""#!/usr/bin/env bash
 if [[ "$1 $2 $3" == 'run lightning_lm export_map_manifest' ]]; then
+  [[ "$TOOL_EXIT" == 0 ]] || exit "$TOOL_EXIT"
   exec "$MAP_MANIFEST_TOOL" "${@:4}"
 elif [[ "$1 $2 $3" == 'run lightning_lm check_localization_inputs' ]]; then
   echo 'mock input delivery check'
   echo "probe arguments: ${*:4}"
   exit "${PROBE_EXIT}"
 elif [[ "$1 $2 $3" == 'run lightning_lm run_loc_online' ]]; then
-  if flock -xn "${SANY_MATCH_FAILURE_DIR%/*}/.run.lock" true; then
+  if flock -xn "$PWD/.run.lock" true; then
     echo "缺少运行目录锁" >&2
     exit 93
+  fi
+  if [[ "$6" == --map_fault_only=true ]]; then
+    [[ $# == 6 && "$4" == "--config=$PWD/config.yaml" && "$5" == "--map=$SANY_MAP_PATH" ]] || exit 94
+    echo "fault arguments: ${*:4}"
+    if [[ "$INTERRUPT_FAULT" == 1 ]]; then
+      trap 'echo "fault stopped" >&2; exit 0' INT
+      echo "fault ready" >&2
+      while true; do sleep .1; done
+    fi
+    echo "mock fault status" >&2
+    exit "$ALGORITHM_EXIT"
   fi
   echo "algorithm arguments: ${*:4}"
   echo "profile path: ${LIGHTNING_LM_COMPUTE_PROFILE_PATH:-<disabled>}"
@@ -125,7 +144,10 @@ exit 91
                 "LEGACY_PROFILE": '1' if legacy_profile else '0',
                 "SANY_VEHICLE_CONFIG": str(root / "vehicle.yaml"),
                 "SANY_VEHICLE_CALIBRATION": str(root / "vehicle_calibration.yaml"),
-                "SANY_MAP_PATH": str(root / "map") if map_override is None else map_override,
+                "SANY_WS": str(root),
+                "SANY_MAP_PATH": str(selected) if map_override is None else map_override,
+                "TOOL_EXIT": str(tool_exit),
+                "INTERRUPT_FAULT": '1' if interrupt_fault else '0',
                 "PROBE_EXIT": str(probe_exit),
                 "ALGORITHM_EXIT": str(algorithm_exit),
                 "MAP_MANIFEST_TOOL": str(MANIFEST_TOOL),
@@ -166,12 +188,24 @@ exit 1
                 os.utime(expired, (1, 1))
                 (root / 'runs/loc/sany_lidar_recent').mkdir()
             # Allow cold Python/NumPy imports and metadata I/O on mounted workspaces.
-            result = subprocess.run(
-                ["bash", str(REPO / "scripts/run_sany_lidar_loc.sh"), "test"],
-                env=env, text=True, capture_output=True, timeout=LAUNCH_TIMEOUT)
+            run = Path(env['LIGHTNING_LM_OUT_ROOT']) / 'test'
+            command = ["bash", str(REPO / "scripts/run_sany_lidar_loc.sh"), "test"]
+            if interrupt_fault:
+                stderr_log = run / "logs/run_loc_online.stderr.log"
+                with subprocess.Popen(command, env=env, text=True, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE) as child:
+                    deadline = time.monotonic() + LAUNCH_TIMEOUT
+                    while child.poll() is None and time.monotonic() < deadline:
+                        if stderr_log.exists() and "fault ready" in stderr_log.read_text():
+                            break
+                        time.sleep(.05)
+                    child.terminate()
+                    stdout, stderr = child.communicate(timeout=5)
+                    result = subprocess.CompletedProcess(command, child.returncode, stdout, stderr)
+            else:
+                result = subprocess.run(command, env=env, text=True, capture_output=True, timeout=LAUNCH_TIMEOUT)
             if managed:
                 self.assertFalse(expired.exists(), result.stderr)
-            run = Path(env['LIGHTNING_LM_OUT_ROOT']) / 'test'
             files = {str(path.relative_to(run)): path.read_text()
                      for path in run.rglob("*") if path.is_file()}
             return result, files
@@ -180,6 +214,7 @@ exit 1
         for extra, expected in ((dict(missing_calibration=True), "vehicle_calibration.yaml"),
                                 (dict(map_override=""), "SANY_MAP_PATH"),
                                 (dict(map_override="relative"), "SANY_MAP_PATH"),
+                                (dict(map_override="/tmp/outside"), "SANY_MAP_PATH"),
                                 (dict(lidar_count=2), "SANY_LOC_LIDAR_COUNT")):
             with self.subTest(**extra):
                 result, files = self.run_launcher(0, 0, **extra)
@@ -307,7 +342,7 @@ exit 1
             self.assertEqual(topic in topics, key.startswith('lidar_') or key == f'imu_{primary}')
         for topic in ('/localization/pose_vel', '/safety/throstle', '/diagnostics/heartbeat/lightning_slam'):
             self.assertIn(topic, topics)
-        for topic in ('/SpeThrCAN4_topic', '/slamPoseRaw_topic', '/tf', '/tf_static', '/rosout'):
+        for topic in ('/localization/fault_status', '/SpeThrCAN4_topic', '/slamPoseRaw_topic', '/tf', '/tf_static', '/rosout'):
             self.assertNotIn(topic, topics)
 
     def test_enabled_can_and_tf_are_recorded(self):
@@ -342,11 +377,30 @@ exit 1
         shared = yaml.safe_load((REPO / "config/sany/localization.yaml").read_text())
         self.assertFalse(shared["output"]["fixed_map_transform"]["enabled"])
 
-    def test_missing_map_manifest_fails_before_sensor_or_algorithm_start(self):
-        result, files = self.run_launcher(0, 0, missing_manifest=True)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("map manifest validation failed", result.stderr)
-        self.assertIn("missing", files["logs/map_manifest.log"])
+    def test_unusable_map_runs_only_fault_heartbeat_before_sensor_probe(self):
+        for extra in (dict(missing_directory=True), dict(missing_manifest=True), dict(invalid_manifest=True)):
+            with self.subTest(**extra):
+                result, files = self.run_launcher(7, 29, record_bag=True, **extra)
+                self.assertEqual(result.returncode, 29, result.stderr)
+                self.assertIn("仅发布故障心跳", result.stderr)
+                self.assertIn("Map manifest rejected:", files["logs/map_manifest.log"])
+                self.assertNotIn("logs/input_check.log", files)
+                self.assertNotIn("logs/rosbag.stdout.log", files)
+                self.assertIn("map_fault_only=1", files["run_metadata.txt"])
+                self.assertIn("map_fault_exit_code=29", files["run_metadata.txt"])
+                self.assertIn("mock fault status", files["logs/run_loc_online.stderr.log"])
+                self.assertIn("--map_fault_only=true", files["logs/run_loc_online.stdout.log"])
+                self.assertNotIn("algorithm arguments:", files["logs/run_loc_online.stdout.log"])
+
+    def test_fault_heartbeat_forwards_stop_to_its_process_group(self):
+        result, files = self.run_launcher(7, 0, missing_manifest=True, interrupt_fault=True)
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertIn("fault stopped", files["logs/run_loc_online.stderr.log"])
+
+    def test_missing_manifest_tool_is_not_a_map_fault(self):
+        result, files = self.run_launcher(7, 0, tool_exit=127)
+        self.assertEqual(result.returncode, 127, result.stderr)
+        self.assertIn("地图检查工具执行失败", result.stderr)
         self.assertNotIn("logs/input_check.log", files)
         self.assertNotIn("logs/run_loc_online.stderr.log", files)
 

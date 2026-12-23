@@ -16,13 +16,13 @@ void MapChunk::AddPoint(const PointType& pt) {
     cloud_->points.emplace_back(pt);
 }
 
-void MapChunk::LoadCloud() {
+bool MapChunk::LoadCloud() {
     if (cloud_ == nullptr) {
         cloud_.reset(new PointCloudType);
     }
-    pcl::io::loadPCDFile(filename_, *cloud_);
-
-    loaded_ = true;
+    const bool read_ok = pcl::io::loadPCDFile(filename_, *cloud_) == 0;
+    loaded_ = true;  // 动态层保留已尝试加载的语义，避免不存在的动态文件被反复读取。
+    return read_ok;
 }
 
 void MapChunk::Unload() {
