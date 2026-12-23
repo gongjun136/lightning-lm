@@ -2250,6 +2250,7 @@ void LidarLoc::RequestGlobalRelocalization() {
 bool LidarLoc::ConsumeIntegrationReset(const ImplementEchoFrame& frame) {
     if (frame.integration_reset_generation <= seen_integration_reset_) return false;
     seen_integration_reset_ = frame.integration_reset_generation;
+    raw_motion_guard_.Reset();
     return options_.reacquire_after_lio_reset_ && loc_inited_ && RelocalizationReady();
 }
 
@@ -2263,6 +2264,7 @@ void LidarLoc::Align(const CloudPtr& input, const ImplementEchoFrame& echo_frame
         RequestGlobalRelocalization();
     }
     if (overlap_reset_requested_.exchange(false)) {
+        raw_motion_guard_.Reset();
         overlap_observer_.ResetContinuity();
         implement_filter_.Reset();
     }
@@ -2312,7 +2314,11 @@ void LidarLoc::Align(const CloudPtr& input, const ImplementEchoFrame& echo_frame
                              std::chrono::milliseconds(500));
     frame_profiling_.assign_pose = assign_pose_profile_timer.Stop();
 
-    if (!loc_inited_ || parking_ || !lo_pose_assigned) implement_filter_.Reset();
+    raw_motion_guard_.BeginFrame(current_time);
+    if (!loc_inited_ || parking_ || !lo_pose_assigned) {
+        implement_filter_.Reset();
+        raw_motion_guard_.Reset();
+    }
     // 阶段 2：处理静止保持。
     if (parking_ && loc_inited_) {
         if (match_failure_recorder_) match_failure_recorder_->ObserveTracking(false);
@@ -2582,6 +2588,8 @@ void LidarLoc::Align(const CloudPtr& input, const ImplementEchoFrame& echo_frame
     // 阶段 6：验证匹配并决定恢复。
     current_score_ = fitness_score;
     double delta_rel_abs_pose = 0;
+    double raw_motion_error = 0.;
+    bool raw_motion_rejected = false;
     bool lidar_loc_odom_valid = true;
 
     if (loc_success_lo || loc_success_self || loc_success_dr) {
@@ -2596,6 +2604,17 @@ void LidarLoc::Align(const CloudPtr& input, const ImplementEchoFrame& echo_frame
     if (loc_success) {
         // 使用平滑前的原始配准解验证，避免 0.1 平滑掩盖大幅修正。
         lidar_loc_odom_valid = CheckLidarOdomValid(res_of_lo, delta_rel_abs_pose);
+        // 上一帧输出混合了 90% 的预测。另用两次原始解检查运动，防止跳到邻近结构后
+        // 恰好贴近漂移的预测、绕过单帧检查。拒绝时维持上一次可信关系。
+        if (lidar_loc_odom_valid && lo_pose_assigned &&
+            !raw_motion_guard_.Consistent(res_of_lo, current_lo_pose_, raw_motion_error)) {
+            lidar_loc_odom_valid = false;
+            raw_motion_rejected = true;
+            LOG(WARNING) << "event=LOC_RAW_MOTION_REJECTED 原始地图匹配与里程计运动不一致"
+                         << " sensor_stamp_ns=" << std::llround(current_time * 1e9)
+                         << " raw_motion_error_m=" << raw_motion_error
+                         << " limit_m=" << RawMotionGuard::kMaxDisagreementM;
+        }
         loc_success = lidar_loc_odom_valid;
     }
     if (loc_success && options_.enable_relocalization_map_consistency_) {
@@ -2607,6 +2626,7 @@ void LidarLoc::Align(const CloudPtr& input, const ImplementEchoFrame& echo_frame
         ApplyMapConsistencyResult(consistency);
         loc_success = consistency.passed;
     }
+    if (loc_success && lo_pose_assigned) raw_motion_guard_.Accept(res_of_lo, current_lo_pose_);
     // [loc-tracking-acceptance]
     last_match_stats_.success = loc_success;
     // 在失败回退前记录实际检查的位姿；保存和地图裁剪由写入器负责。
@@ -2735,6 +2755,9 @@ void LidarLoc::Align(const CloudPtr& input, const ImplementEchoFrame& echo_frame
                      << ", raw_odom_valid=" << lidar_loc_odom_valid
                      << ", raw_odom_delta=" << delta_rel_abs_pose
                      << ", raw_odom_limit=" << options_.lidar_loc_odom_th_
+                     << ", raw_motion_rejected=" << raw_motion_rejected
+                     << ", raw_motion_error_m=" << raw_motion_error
+                     << ", raw_motion_limit_m=" << RawMotionGuard::kMaxDisagreementM
                      << ", map_checked=" << last_match_stats_.map_consistency_evaluated
                      << ", map_overlap=" << last_match_stats_.map_overlap_ratio
                      << ", map_overlap_check_enabled=" << options_.tracking_map_overlap_check_enabled_

@@ -512,6 +512,13 @@ def record_runtime_protection(protections, key, line, row):
     if key == 'stale_lidar_correction':
         title = '过期 LIO 校正被丢弃'
         evidence = {k: row[k] for k in ('age', 'hard_deadline') if k in row}
+    elif key == 'raw_motion_rejected':
+        title = '原始地图匹配与激光里程计运动一致性检查未通过'
+        evidence = {k: row[k] for k in ('raw_motion_error_m', 'limit_m') if k in row}
+        # fields() 会把数值转成浮点数，纳秒时间戳须直接从日志取整。
+        stamp = re.search(r'\bsensor_stamp_ns=(\d+)\b', line)
+        if stamp:
+            evidence['sensor_stamp_ns'] = int(stamp[1])
     elif key == 'lidar_preprocess_failed':
         title = '已接收的雷达帧预处理失败（抽样日志，累计值截至记录时）'
         evidence = {}
@@ -705,6 +712,9 @@ def log_rows(path, budget, warnings, reference=None, context=None,
             while f.tell() < size:
                 offset = f.tell()
                 line = f.readline(min(128 * 1024, size - offset)).decode(errors='replace')
+                # glog 彩色输出可能把上一行的复位码写到下一条时间戳前。保留原始字节偏移。
+                if '\x1b[' in line:
+                    line = re.sub(r'\x1b\[[0-9;]*m', '', line)
                 if 'event=LOC_IMPLEMENT_FILTER ' in line and has_event(line, 'LOC_IMPLEMENT_FILTER'):
                     # 日志按帧抽样，仅报告实际观察到的记录，不外推全程剔除率。
                     echo = config.setdefault('_implement_echo', {})
@@ -742,6 +752,8 @@ def log_rows(path, budget, warnings, reference=None, context=None,
                         protection_key = 'adaptive_lidar_load_step'
                     elif has_event(line, 'LOC_LIDAR_PREPROCESS_FAILED'):
                         protection_key = 'lidar_preprocess_failed'
+                    elif has_event(line, 'LOC_RAW_MOTION_REJECTED'):
+                        protection_key = 'raw_motion_rejected'
                 contextual = context is not None and (
                     any_event(line, CONTEXT_EVENTS) or
                     any(marker in line for marker in ('GLOBAL_RELOCALIZATION[', 'SOLID_KISS_REJECT')))
@@ -1300,6 +1312,19 @@ def matching_rejection(clue):
     score = re.search(r'\bscore:\s*([^\s,]+)', clue['text'])
     title = MATCH_REJECTION_TITLES.get(reason,
                 '未记录具体拒绝码，不能仅凭迭代次数确认未收敛' if reason is None else '未识别拒绝码，保留原始记录')
+    if reason == 'raw_odometry_disagreement' and values.get('raw_motion_rejected') in (0, 1):
+        # 两项检查共用拒绝码。旧日志缺少标志时保留原有解释，不根据默认数值猜测。
+        if values['raw_motion_rejected'] == 1:
+            title = '以上次通过验收的原始地图位姿为基准，运动一致性检查未通过'
+            error, limit = number(values.get('raw_motion_error_m')), number(values.get('raw_motion_limit_m'))
+        else:
+            title = '以上一帧输出为基准，原始配准与激光里程计增量不一致'
+            error, limit = number(values.get('raw_odom_delta')), number(values.get('raw_odom_limit'))
+        # 非有限输入也会触发保护，且误差可能仍为默认零值。
+        if error is not None and limit is not None and error > limit > 0:
+            title += f'（水平偏差 {error:g} m，限值 {limit:g} m）'
+        else:
+            title += '（日志数值不足以确认水平偏差超限）'
     if reason == 'map_overlap' and values.get('map_overlap_check_enabled') == 0:
         title = '证据矛盾：重合率检查已关闭，但记录的拒绝项仍为 map_overlap'
     return dict(reason_code=reason, title=title,
@@ -1311,8 +1336,9 @@ def matching_rejection(clue):
                           'ndt_budget_exhausted', 'ndt_numerical_failure', 'ndt_transform_finite', 'ndt_confidence_finite',
                           'ndt_point_limit', 'ndt_input_points', 'ndt_retry',
                           'raw_odom_valid', 'raw_odom_delta', 'raw_odom_limit',
+                          'raw_motion_rejected', 'raw_motion_error_m', 'raw_motion_limit_m',
                           'consecutive_rejected_matches', 'lost_frame_threshold',
-                          'map_overlap_check_enabled', 'map_overlap', 'map_min_overlap',
+                          'map_checked', 'map_overlap_check_enabled', 'map_overlap', 'map_min_overlap',
                           'snapshot_recorder_present', 'snapshot_capture_admitted') if k in values},
                 snapshots=[], relation='故障起点附近的实际匹配拒绝；不等于物理根因')
 

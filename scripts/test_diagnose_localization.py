@@ -311,6 +311,52 @@ class DiagnosisTest(unittest.TestCase):
         self.assertIn('本次未执行 NDT', text)
         self.assertIn('本帧未入队', text)
 
+    def test_raw_motion_rejection_reports_anchor_error_without_double_counting(self):
+        stamp = 1794803700600056321
+        self.log.write_text(
+            'I1028 12:00:00.000000 42] SAFETY_DIAGNOSTIC sequence=1 raw_runstate=0 published_runstate=0\n'
+            f'\x1b[0;33mW1028 12:00:01.000000 42] event=LOC_RAW_MOTION_REJECTED sensor_stamp_ns={stamp} '
+            'raw_motion_error_m=0.606 limit_m=0.25\n'
+            f'\x1b[m\x1b[0;33mW1028 12:00:01.000010 42] event=LOC_MATCH_FAILED 激光定位匹配失败 score: 3.1, sensor_stamp_ns={stamp}, '
+            'rejection_reason=raw_odometry_disagreement, raw_odom_valid=0, raw_odom_delta=0.035, raw_odom_limit=1, '
+            'raw_motion_rejected=1, raw_motion_error_m=0.606, raw_motion_limit_m=0.25, map_checked=0, map_overlap=0\n'
+            'I1028 12:00:01.010000 42] SAFETY_DIAGNOSTIC sequence=2 raw_runstate=4 published_runstate=4 '
+            'startup_pending=0 output_stale=0 output_gate_open=0 latest_match_valid=0 confirmed_tracking_lost=0\n')
+        report = d.analyze(self.run, None, '指定路径', [])
+        protection, = report['runtime_protections']
+        self.assertEqual((protection['key'], protection['count']), ('raw_motion_rejected', 1))
+        self.assertEqual(protection['first_time'], '10-28 12:00:01.000000')
+        self.assertEqual(protection['evidence'], dict(sensor_stamp_ns=stamp, raw_motion_error_m=.606, limit_m=.25))
+        finding, = report['findings']
+        detail = finding['matching_rejection']
+        self.assertEqual(detail['reason_code'], 'raw_odometry_disagreement')
+        self.assertEqual(detail['sensor_stamp_ns'], stamp)
+        for key, value in dict(raw_odom_delta=.035, raw_odom_limit=1, raw_motion_rejected=1,
+                               raw_motion_error_m=.606, raw_motion_limit_m=.25).items():
+            self.assertEqual(detail['evidence'][key], value)
+        view = d.diagnostic_summary.rejection_view(detail)['text']
+        for text in (d.render(report), view, d.matching_summary(finding['onset_context'][0], {})[0]):
+            self.assertIn('上次通过验收', text)
+            self.assertIn('水平偏差 0.606 m，限值 0.25 m', text)
+        self.assertNotIn('地图重合率=0', view)
+
+    def test_raw_motion_rejection_uses_explicit_flag_and_recorded_values_only(self):
+        base = 'event=LOC_MATCH_FAILED raw_odom_delta=1.15 raw_odom_limit=1 rejection_reason='
+        legacy = base + 'raw_odometry_disagreement'
+        old = d.matching_rejection(dict(time='t', text=legacy))
+        self.assertIn('里程计增量差超限', old['title'])
+        self.assertNotIn('raw_motion_rejected', old['evidence'])
+        values = ' raw_motion_rejected=0 raw_motion_error_m=0 raw_motion_limit_m=.25'
+        single = d.matching_rejection(dict(time='t', text=legacy + values))
+        self.assertIn('上一帧输出', single['title'])
+        self.assertIn('水平偏差 1.15 m，限值 1 m', single['title'])
+        ndt = d.matching_rejection(dict(time='t', text=base + 'ndt_not_converged' + values))
+        self.assertEqual(ndt['title'], d.MATCH_REJECTION_TITLES['ndt_not_converged'])
+        for suffix in ('', ' raw_motion_error_m=nan', ' raw_motion_error_m=0 raw_motion_limit_m=0.25'):
+            incomplete = d.matching_rejection(dict(time='t', text=legacy + ' raw_motion_rejected=1' + suffix))
+            self.assertIn('上次通过验收', incomplete['title'])
+            self.assertIn('不足以确认', incomplete['title'])
+
     def test_saved_snapshot_is_joined_after_fault_recovery_without_claiming_current_file(self):
         stamp = 1793600419700208896
         name = 'match_failure_1793188801000000000_42_1'

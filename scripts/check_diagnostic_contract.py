@@ -36,6 +36,7 @@ SOURCES = (
     'src/core/localization/lidar_loc/lidar_loc.cc',
     'src/core/localization/lidar_loc/regional_geometry.h',
     'src/core/localization/lidar_loc/motion_reachability.h',
+    'src/core/localization/lidar_loc/raw_motion_guard.h',
     'src/core/localization/lidar_loc/lidar_loc.h',
     'src/core/localization/solid_relocalizer.cc',
     'src/core/localization/pose_graph/pgo.cc',

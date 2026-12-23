@@ -65,9 +65,40 @@ void Require(bool condition, const char* message) {
         std::exit(1);
     }
 }
+
+void TestRawMotionGuard() {
+    using namespace lightning;
+    loc::RawMotionGuard guard;
+    double error = 0.;
+    const SE3 raw(SO3(), Vec3d(36.653, 75.9111, 0.));
+    const SE3 jumped(SO3(), Vec3d(37.6038, 75.8557, 0.));
+    const SE3 moved(SO3(), Vec3d(.346, -.020, 0.));
+    guard.BeginFrame(1.);
+    guard.Accept(raw, SE3());
+    for (int i = 1; i <= 8; ++i) {
+        guard.BeginFrame(1. + .1 * i);
+        Require(!guard.Consistent(jumped, moved, error) && error > .6,
+                "a rejected jump cannot become the new map anchor");
+    }
+    Require(guard.Consistent(raw * moved, moved, error), "correct raw motion can recover");
+    guard.BeginFrame(2.4);
+    Require(guard.Consistent(jumped, moved, error), "do not compare across a sensor gap");
+    const SE3 rotated(SO3::exp(Vec3d(0., 0., 1.57)), Vec3d(1., 2., 0.));
+    guard.Accept(rotated * moved, moved);
+    const SE3 reverse(SO3::exp(Vec3d(0., 0., .12)), Vec3d(-.7, .1, .01));
+    guard.BeginFrame(2.5);
+    Require(guard.Consistent(rotated * reverse, reverse, error) && error < 1e-9,
+            "reverse motion and turns must use the correct map axes");
+    guard.BeginFrame(2.4);
+    Require(guard.Consistent(jumped, moved, error), "rewinding the clock clears the anchor");
+    guard.Accept(raw, SE3());
+    guard.Reset();
+    Require(guard.Consistent(jumped, moved, error), "reset clears stale map constraints");
+}
 }
 
 int main() {
+    TestRawMotionGuard();
     using namespace lightning;
     using namespace lightning::loc;
     using Access = LidarLocRegressionAccess;

@@ -352,7 +352,9 @@ def rejection_view(mr):
         items.append('连续拒绝=' + fmt(ev.get('consecutive_rejected_matches')) + ' / 丢失阈值=' + fmt(ev.get('lost_frame_threshold')))
     if ev.get('map_overlap_check_enabled') in (0, 1):
         items.append('重合率检查=' + ('开启' if ev['map_overlap_check_enabled'] else '关闭（仅统计）'))
-    if 'map_overlap' in ev:
+    if ev.get('map_checked') == 0:
+        items.append('地图一致性未检查')
+    elif 'map_overlap' in ev:
         items.append('地图重合率=' + fmt(ev.get('map_overlap')) + ' / 配置阈值=' + fmt(ev.get('map_min_overlap')))
     if ev.get('map_checked') == 1 and 'map_gravity_cos' in ev:
         measured, minimum = finite(ev.get('map_gravity_cos')), finite(ev.get('map_min_gravity_cos'))
