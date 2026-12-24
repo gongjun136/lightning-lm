@@ -48,6 +48,7 @@ class ImuProcess {
         double max_acc_std = std::numeric_limits<double>::infinity();  ///< 加速度标准差上限，单位与原始输入一致，尚未应用初始化后的尺度修正。
         double min_mean_acc_norm = 0.0;  ///< 平均加速度模长下限，单位与原始输入一致。
         double max_mean_acc_norm = std::numeric_limits<double>::infinity();  ///< 平均加速度模长上限，单位与原始输入一致。
+        bool require_lidar_stationarity = false;  ///< SANY 启动需以雷达几何独立验证静止。
         double initial_yaw_deg = 0.0;  ///< 初始化使用的航向角（deg）。
     };
 
@@ -112,11 +113,20 @@ class ImuProcess {
 
    private:
     /// 静止初始化：估计加速度/角速度均值、噪声方差、初始重力方向和陀螺零偏。
-    void IMUInit(const MeasureGroup &meas, ESKF &kf_state, int &N);
+    bool IMUInit(const MeasureGroup &meas, ESKF &kf_state, int &N);
     /// 正常运行阶段：用IMU积分预测状态，并把点云补偿到扫描结束时刻。
     void UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, CloudPtr &pcl_out);
 
     bool InitializationReady() const;
+    bool StationaryWindow() const;
+    bool AppendCandidate(const MeasureGroup &meas);
+    void ClearCandidate() {
+        init_samples_.clear();
+        init_scans_.clear();
+        init_last_scan_time_ = 0.;
+    }
+    std::vector<CloudPtr> init_scans_;
+    double init_last_scan_time_ = 0.;
 
     PostPredictCallback post_predict_callback_;  ///< 每次状态预测后调用的可选回调。
     PointCloudType::Ptr cur_pcl_un_ = nullptr;  ///< 当前帧去畸变点云缓存，Reset时重新分配
@@ -168,7 +178,7 @@ inline void ImuProcess::Reset() {
     imu_need_init_ = true;
     init_iter_num_ = 1;
     imu_queue_.clear();
-    init_samples_.clear();
+    ClearCandidate();
     imu_pose_.clear();
     initial_rotation_ = SO3();
     last_imu_.reset(new lightning::IMU());
@@ -211,24 +221,30 @@ inline void ImuProcess::SetAccBiasCov(const Vec3d &b_a) { cov_bias_acc_ = b_a; }
  *
  * 以下名称与函数体中的“阶段 1”至“阶段 4”对应，可按阶段定位源码。
  *
- * @note 候选状态会在静止门槛确认前写入；是否真正完成初始化由调用者 Process() 中的 InitializationReady() 决定。
+ * @note 只有通过完整窗口的静止检验才写入滤波状态，返回 true 表示本帧完成初始化。
  * 角速度均值作为初始陀螺零偏，加速度计零偏置零；预测噪声在初始化通过后改用配置尺度。
  *
  * @param meas 当前帧的 IMU 集合；Process() 已检查其非空。
  * @param kf_state 接收候选状态与协方差的 ESKF。
  * @param N 当前保留窗口的样本数，重算后写回。
  */
-inline void ImuProcess::IMUInit(const MeasureGroup &meas, ESKF &kf_state, int &N) {
+inline bool ImuProcess::IMUInit(const MeasureGroup &meas, ESKF &kf_state, int &N) {
     // 阶段 1：维护初始化样本窗口。
     if (b_first_frame_) {
         Reset();
         b_first_frame_ = false;
     }
-    for (const auto &imu : meas.imu_) init_samples_.push_back(imu);
-    if (init_samples_.empty()) return;
-    const double retention_duration = std::max(1.0, 5.0 * init_options_.min_duration);
-    const double oldest_allowed = init_samples_.back()->timestamp - retention_duration;
-    while (init_samples_.size() > 1 && init_samples_[1]->timestamp <= oldest_allowed) init_samples_.pop_front();
+    if (init_options_.require_lidar_stationarity) {
+        if (!AppendCandidate(meas)) {
+            ClearCandidate();
+            return false;
+        }
+    } else {
+        for (const auto &imu : meas.imu_) init_samples_.push_back(imu);
+        const double retention_duration = std::max(1.0, 5.0 * init_options_.min_duration);
+        const double oldest_allowed = init_samples_.back()->timestamp - retention_duration;
+        while (init_samples_.size() > 1 && init_samples_[1]->timestamp <= oldest_allowed) init_samples_.pop_front();
+    }
 
     // 阶段 2：重算静止统计和样本数。
     mean_acc_.setZero();
@@ -251,6 +267,21 @@ inline void ImuProcess::IMUInit(const MeasureGroup &meas, ESKF &kf_state, int &N
     cov_acc_ /= denominator;
     cov_gyr_ /= denominator;
     N = static_cast<int>(init_samples_.size());
+
+    if (init_options_.require_lidar_stationarity) {
+        if (N < init_options_.min_samples ||
+            init_samples_.back()->timestamp - init_samples_.front()->timestamp < init_options_.min_duration) {
+            return false;
+        }
+        if (!InitializationReady() || !StationaryWindow()) {
+            // 运动窗口不再参与下一次估计，避免将刹车和停车后的样本混成错误零偏。
+            ClearCandidate();
+            return false;
+        }
+        init_scans_.clear();
+    } else if (!InitializationReady()) {
+        return false;
+    }
 
     // 阶段 3：写入姿态重力和零偏。
     // 将静止统计结果写入ESKF：用加速度均值对齐初始姿态，重力固定在世界系-z，角速度均值为陀螺零偏。
@@ -296,6 +327,7 @@ inline void ImuProcess::IMUInit(const MeasureGroup &meas, ESKF &kf_state, int &N
 
     // 缓存当前批次最后一条IMU，供后续点云去畸变形成跨帧积分区间。
     last_imu_ = meas.imu_.back();
+    return true;
 }
 
 // [imu-init-ready]
@@ -547,6 +579,7 @@ inline void ImuProcess::UndistortPcl(const MeasureGroup &meas, ESKF &kf_state, C
 inline void ImuProcess::Process(const MeasureGroup &meas, ESKF &kf_state, CloudPtr &scan) {
     // 阶段 1：检查IMU输入。
     if (meas.imu_.empty()) {
+        if (imu_need_init_ && init_options_.require_lidar_stationarity) ClearCandidate();
         // 没有IMU时无法初始化或去畸变，直接跳过当前帧。
         return;
     }
@@ -555,16 +588,8 @@ inline void ImuProcess::Process(const MeasureGroup &meas, ESKF &kf_state, CloudP
     // [imu-init-ready-transition]
     if (imu_need_init_) {
         // 初始化阶段每来一帧Lidar，就把该帧对应的IMU继续累积到均值/方差估计里。
-        IMUInit(meas, kf_state, init_iter_num_);
-
-        // IMUInit重算保留窗口样本数；是否结束初始化还要检查持续时间和静止统计。
-        imu_need_init_ = true;
-
-        // 缓存当前帧最后一条IMU，初始化结束后的第一帧去畸变仍需要跨帧连续积分。
-        last_imu_ = meas.imu_.back();
-
-        auto imu_state = kf_state.GetX();
-        if (InitializationReady()) {
+        if (IMUInit(meas, kf_state, init_iter_num_)) {
+            auto imu_state = kf_state.GetX();
             // cov_acc_ *= pow(meas_acc_scale_, 2);  // 使用缓存的缩放因子，方差则需要平方
             // 就绪后清除标志；本次仍从初始化分支末尾返回，后续调用才进入去畸变。
             imu_need_init_ = false;

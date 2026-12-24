@@ -1319,6 +1319,50 @@ class DiagnosisTest(unittest.TestCase):
         _, config = d.log_rows(self.log, d.MIB, [], dt.datetime(2026, 10, 28, tzinfo=dt.timezone.utc), [])
         self.assertIn('lio_match_error', config['_tracking_affinity'])
 
+    def test_imu_static_windows_and_odometry_veto_are_evidence_not_failures(self):
+        self.log.write_text(
+            'I1028 21:10:58.002000 42] event=IMU_INIT_STATIC_CHECK 启动静止检查 gyro_peak_rad_s=0.01 '
+            'acc_peak_g=0.02 imu_stable=0 planes=0 observable=0 offset_m=0 angle_rad=0 rms_m=0 passed=0\n'
+            'I1028 21:11:00.002000 42] event=IMU_INIT_STATIC_CHECK 启动静止检查 gyro_peak_rad_s=0.001 '
+            'acc_peak_g=0.002 imu_stable=1 planes=234 observable=1 offset_m=0.009 angle_rad=0.0001 rms_m=0.015 passed=1\n'
+            'W1028 21:15:58.002000 42] event=LOC_RELOCALIZATION_ODOMETRY_VETO 重定位与连续激光惯性里程计冲突 '
+            'candidate=210 age_s=300 path_m=1000 xy_m=238 rotation_deg=179 max_xy_m=30 max_rotation_deg=30\n'
+            'I1028 21:15:59.002000 42] event=LOC_RELOCALIZATION_DECISION_DEFERRED relocalization_reason=lio_motion_conflict\n'
+            'I1028 21:16:00.002000 42] SAFETY_DIAGNOSTIC sequence=1 raw_runstate=0 published_runstate=0\n')
+        report = d.analyze(self.run, None, '指定路径', [])
+        self.assertEqual(report['findings'], [])
+        summary = d.diagnostic_summary.build_summary(report)
+        checks = summary['imu_static_check']
+        self.assertEqual((checks['observed_count'], checks['rejected_count']), (2, 1))
+        self.assertIsNone(checks['records'][0]['evidence']['offset_m'])
+        self.assertTrue(checks['latest']['passed'])
+        self.assertAlmostEqual(checks['latest']['evidence']['rms_m'], 0.015)
+        acceptance = summary['relocalization_acceptance']
+        veto = acceptance['latest_odometry_veto']
+        self.assertFalse(veto['accepted'])
+        self.assertEqual(veto['reason'], 'lio_motion_conflict')
+        self.assertEqual(acceptance['latest']['reason'], 'lio_motion_conflict')
+        self.assertEqual(veto['values']['rotation_deg'], 179)
+        self.assertEqual(veto['values']['max_rotation_deg'], 30)
+        text = d.diagnostic_summary.render_text(summary)
+        self.assertIn('启动静止检查在已读日志中有 2 个窗口，拒绝 1 个', text)
+        self.assertIn('里程计否决重定位候选 210', text)
+        self.assertIn('位置差 238 m', text)
+
+    def test_imu_static_window_coverage_and_legacy_unknown(self):
+        first = 'I1028 12:00:00.000000 42] event=IMU_INIT_STATIC_CHECK 启动静止检查 imu_stable=1 observable=0 offset_m=0 passed=0\n'
+        last = 'I1028 12:00:02.000000 42] event=IMU_INIT_STATIC_CHECK 启动静止检查 imu_stable=1 observable=1 rms_m=nan\n'
+        self.log.write_text(first + 'x' * 512 + '\n' + last)
+        _, config = d.log_rows(self.log, 200, [])
+        checks = config['_imu_static_check']
+        self.assertEqual(checks['observed_count'], 2)
+        self.assertIsNone(checks['records'][0]['evidence']['offset_m'])
+        self.assertIsNone(checks['latest']['passed'])
+        self.assertIsNone(checks['latest']['evidence']['rms_m'])
+        self.log.write_text('event=IMU_INIT_DONE 定位启动\n')
+        self.assertNotIn('_imu_static_check', d.log_rows(self.log, 200, [])[1])
+        self.assertIsNone(d.relocalization_acceptance_report([])['latest_odometry_veto'])
+
     def test_dual_core_and_worker_failure_are_not_a_relocalization_acceptance(self):
         self.log.write_text('I1028 21:10:58.002000 42] event=LOC_DUAL_CORE 双核定位 cpuset=10-11 ndt_threads=1\n'
                             'E1028 21:10:58.102000 42] event=LOC_RELOCALIZATION_WORKER_FAILED 独立重定位未提交 reason=stale_result\n')

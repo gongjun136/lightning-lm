@@ -8,6 +8,7 @@
 #include <Eigen/Core>
 #include <yaml-cpp/yaml.h>
 #include "common/point_def.h"
+#include "core/localization/lidar_loc/recovery_odometry.h"
 #include "core/localization/lidar_loc/implement_input_buffer.h"
 #include "core/localization/lidar_loc/sw956e_model.h"
 
@@ -25,6 +26,7 @@ struct ImplementEchoFrame {
     // T_odom_lidar，已合入主雷达到 IMU 的杆臂和旋转。
     Eigen::Matrix4d lo_pose = Eigen::Matrix4d::Identity();
     Eigen::Matrix3f body_rotation = Eigen::Matrix3f::Identity();
+    RecoverySample recovery;
 };
 
 // 只在地图匹配线程使用。候选框以主雷达为原点，轴向与前端自车过滤一致。

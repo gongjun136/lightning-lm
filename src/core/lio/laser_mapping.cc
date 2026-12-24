@@ -15,6 +15,7 @@
 #include "common/pcd_io.h"
 #include "core/lightning_math.hpp"
 #include "laser_mapping.h"
+#include "imu_stationarity.h"
 
 #include <opencv2/core/mat.hpp>
 #include <opencv2/highgui.hpp>
@@ -28,6 +29,55 @@
 #include "wrapper/ros_utils.h"
 
 namespace lightning {
+
+// 不跨断流、回拨或过长预滚拼接静止证据。扫描只保留共享引用，成功或拒绝后立即释放。
+bool ImuProcess::AppendCandidate(const MeasureGroup &meas) {
+    const double end = meas.lidar_end_time_;
+    if (!meas.scan_ || meas.scan_->empty() || !std::isfinite(end) ||
+        init_scans_.size() >= 100 || init_samples_.size() + meas.imu_.size() > 4000 ||
+        (!init_scans_.empty() && (end <= init_last_scan_time_ || end - init_last_scan_time_ > .25))) {
+        return false;
+    }
+    for (const auto &imu : meas.imu_) {
+        if (!imu || !std::isfinite(imu->timestamp) || !imu->angular_velocity.allFinite() ||
+            !imu->linear_acceleration.allFinite()) return false;
+        if (init_samples_.empty() && imu->timestamp < meas.lidar_begin_time_ - .01) continue;
+        if (!init_samples_.empty()) {
+            const double gap = imu->timestamp - init_samples_.back()->timestamp;
+            if (gap <= 0. || gap > .05) return false;
+        }
+        init_samples_.push_back(imu);
+    }
+    if (init_samples_.empty() || std::abs(end - init_samples_.back()->timestamp) > .05) return false;
+    init_scans_.push_back(meas.scan_);
+    init_last_scan_time_ = end;
+    return true;
+}
+
+bool ImuProcess::StationaryWindow() const {
+    // 比较分段均值，防止相反方向的转动和加减速在全窗均值中抵消。
+    double gyro_peak = 0., acc_peak = 0.;
+    const auto n = init_samples_.size();
+    if (n < 4 || mean_acc_.norm() < 1e-6) return false;
+    for (std::size_t part = 0; part < 4; ++part) {
+        Vec3d gyro = Vec3d::Zero(), acc = Vec3d::Zero();
+        const auto first = n * part / 4, last = n * (part + 1) / 4;
+        for (auto i = first; i < last; ++i) {
+            gyro += init_samples_[i]->angular_velocity;
+            acc += init_samples_[i]->linear_acceleration;
+        }
+        const double count = static_cast<double>(last - first);
+        gyro_peak = std::max(gyro_peak, (gyro / count - mean_gyr_).norm());
+        acc_peak = std::max(acc_peak, (acc / count - mean_acc_).norm() / mean_acc_.norm());
+    }
+    const bool stable = gyro_peak <= .003 && acc_peak <= .015;
+    const auto e = stable ? startup::CheckStaticSurfaces(init_scans_) : startup::StaticEvidence{};
+    LOG(INFO) << "event=IMU_INIT_STATIC_CHECK 启动静止检查 gyro_peak_rad_s=" << gyro_peak
+              << " acc_peak_g=" << acc_peak << " imu_stable=" << stable << " planes=" << e.planes
+              << " observable=" << e.observable << " offset_m=" << e.offset_m
+              << " angle_rad=" << e.angle_rad << " rms_m=" << e.rms_m << " passed=" << e.Passed();
+    return e.Passed();
+}
 
 /**
  * @brief 配置 LIO 前端并绑定观测与预测回调。
@@ -218,9 +268,17 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
         p_imu_->SetUseIMUFilter(use_imu_filter);
         options_.proj_kfs_ = yaml["fasterlio"]["proj_kfs"].as<bool>();
 
+        const bool sany = yaml["sany_vehicle_config"] ||
+                          (yaml["common"] && yaml["common"]["dataset"] &&
+                           yaml["common"]["dataset"].as<std::string>() == "sany");
+        if (sany && !yaml["imu_initialization"]) {
+            LOG(ERROR) << "event=LIO_CONFIG_INVALID 三一配置缺少 imu_initialization 静止初始化参数";
+            return false;
+        }
         if (yaml["imu_initialization"]) {
             const YAML::Node init = yaml["imu_initialization"];
             ImuProcess::InitializationOptions init_options;
+            init_options.require_lidar_stationarity = sany;
             if (init["min_duration"]) init_options.min_duration = init["min_duration"].as<double>();
             if (init["min_samples"]) init_options.min_samples = init["min_samples"].as<int>();
             if (init["max_mean_gyro_norm"]) {
@@ -237,7 +295,8 @@ bool LaserMapping::LoadParamsFromYAML(const std::string &yaml_file) {
             if (init["initial_yaw_deg"]) {
                 init_options.initial_yaw_deg = init["initial_yaw_deg"].as<double>();
             }
-            if (init_options.min_duration <= 0.0 || init_options.min_samples < 2 ||
+            if (!std::isfinite(init_options.min_duration) || init_options.min_duration <= 0.0 ||
+                init_options.min_samples < 2 ||
                 init_options.min_mean_acc_norm < 0.0 ||
                 init_options.max_mean_acc_norm < init_options.min_mean_acc_norm ||
                 !std::isfinite(init_options.initial_yaw_deg)) {
@@ -721,6 +780,7 @@ LaserMapping::RunStatus LaserMapping::RunDetailed() {
     const profiling::TimingSample sync_timing = sync_profile_timer.Stop();
 
     if (measures_.imu_.empty()) {
+        if (!p_imu_->IsIMUInited()) p_imu_->Reset();
         ++pre_imu_drop_count_;
         last_tracking_healthy_ = false;
         debug_event::ReportState("lio_missing_imu", true,

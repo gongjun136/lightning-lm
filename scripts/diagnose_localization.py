@@ -648,6 +648,32 @@ def record_trajectory_event(config, line, source):
         trajectory['last_disk_error_source'] = source
 
 
+def record_imu_static_check(config, line, source):
+    """启动窗口单独有界保存，避免长时间运行后被最近的跟踪日志挤出。"""
+    if not has_event(line, 'IMU_INIT_STATIC_CHECK'):
+        return
+    row = fields(line.partition(' detail=')[0])
+    match = re.search(r'\b\w(\d{4})\s+([\d:.]+)', line)
+    time = f'{match[1][:2]}-{match[1][2:]} {match[2]}' if match else None
+    evidence = {k: number(row.get(k)) for k in ('gyro_peak_rad_s', 'acc_peak_g', 'imu_stable',
+                'planes', 'observable', 'offset_m', 'angle_rad', 'rms_m')}
+    passed = row.get('passed') if row.get('passed') in (0, 1) else None
+    if evidence['imu_stable'] == 0:
+        # 未执行几何检查时日志中的零值为占位，不能按零位移解释。
+        for key in ('planes', 'observable', 'offset_m', 'angle_rad', 'rms_m'):
+            evidence[key] = None
+    elif evidence['observable'] != 1:
+        for key in ('offset_m', 'angle_rad', 'rms_m'):
+            evidence[key] = None
+    record = dict(time=time, source=source, passed=bool(passed) if passed is not None else None,
+                  evidence=evidence)
+    checks = config.setdefault('_imu_static_check', dict(records=[], observed_count=0, rejected_count=0))
+    checks['observed_count'] += 1
+    checks['rejected_count'] += int(passed == 0)
+    checks['latest'] = record
+    checks['records'] = (checks['records'] + [record])[-12:]
+
+
 def log_rows(path, budget, warnings, reference=None, context=None,
              protections=None, protection_window=None, input_timing=None):
     """Bounded tail, original byte offsets as evidence; does not slurp the log."""
@@ -663,8 +689,16 @@ def log_rows(path, budget, warnings, reference=None, context=None,
     try:
         with path.open('rb') as f:
             # Runtime config is near startup; read at most 1 MiB independently.
-            head = f.read(MIB).decode(errors='replace')
-            for line in head.splitlines():
+            head = f.read(MIB)
+            size = os.fstat(f.fileno()).st_size
+            start = max(0, size - budget)
+            head_offset = 0
+            for raw in head.splitlines(keepends=True):
+                line = raw.decode(errors='replace')
+                # 尾部读取会跳过 start 所在行，头尾重叠时同一记录只计一次。
+                if start and head_offset <= start and b'event=IMU_INIT_STATIC_CHECK ' in raw and raw.endswith(b'\n'):
+                    record_imu_static_check(config, line, f'{path}:byte={head_offset}')
+                head_offset += len(raw)
                 if 'LOCALIZATION_DTC_CONFIG' in line:
                     config.update(fields(line))
                 if 'LOCALIZATION_DIAGNOSTIC_BUILD' in line:
@@ -716,8 +750,6 @@ def log_rows(path, budget, warnings, reference=None, context=None,
                         if k in ('ndt_max_points', 'ndt_retry_max_points')}
                 if 'event=LIO_POINT_BUDGET_CONFIG ' in line:
                     config['_lio_point_budget_policy'] = fields(line)
-            size = os.fstat(f.fileno()).st_size
-            start = max(0, size - budget)
             f.seek(start)
             if start:
                 f.readline()
@@ -728,6 +760,8 @@ def log_rows(path, budget, warnings, reference=None, context=None,
                 # glog 彩色输出可能把上一行的复位码写到下一条时间戳前。保留原始字节偏移。
                 if '\x1b[' in line:
                     line = re.sub(r'\x1b\[[0-9;]*m', '', line)
+                if 'event=IMU_INIT_STATIC_CHECK ' in line:
+                    record_imu_static_check(config, line, f'{path}:byte={offset}')
                 if 'event=LOC_IMPLEMENT_FILTER ' in line and has_event(line, 'LOC_IMPLEMENT_FILTER'):
                     # 日志按帧抽样，仅报告实际观察到的记录，不外推全程剔除率。
                     echo = config.setdefault('_implement_echo', {})
@@ -1822,14 +1856,17 @@ def relocalization_acceptance_report(context):
              'LOC_RELOCALIZATION_TRUNCATED', 'LOC_RELOCALIZATION_HYPOTHESIS', 'LOC_RELOCALIZATION_COMPARISON',
              'LOC_RELOCALIZATION_CONFIRMING', 'LOC_RELOCALIZATION_ACCEPTED',
              'LOC_RELOCALIZATION_WORKER_FAILED', 'LOC_RELOCALIZATION_WORKER_START',
-             'LOC_RELOCALIZATION_WORKER_READY')
+             'LOC_RELOCALIZATION_WORKER_READY', 'LOC_RELOCALIZATION_ODOMETRY_VETO')
     records = []
     for clue in context:
         text = clue.get('text', '')
         event = next((c for c in codes if has_event(text, c)), None)
         if event is None: continue
         values = dict(re.findall(r'([A-Za-z_]\w*)=([^\s,]+)', text))
-        records.append(dict(time=clue.get('time'), event=event, reason=values.get('reason'),
+        reason = values.get('reason') or values.get('relocalization_reason')
+        if event == 'LOC_RELOCALIZATION_ODOMETRY_VETO' and not reason:
+            reason = 'lio_motion_conflict'
+        records.append(dict(time=clue.get('time'), source=clue.get('source'), event=event, reason=reason,
                             candidate_source=values.get('source'),
                             confirmation_source=values.get('confirmation_source'),
                             accepted=event == 'LOC_RELOCALIZATION_ACCEPTED',
@@ -1837,11 +1874,14 @@ def relocalization_acceptance_report(context):
                                     ('candidate', 'confirmations', 'distinct_passed', 'selected', 'truncated',
                                      'fresh_candidates', 'precheck_overlap', 'overlap', 'age_sec', 'confirmation_age_sec',
                                      'attempt_ms', 'refinement_ms', 'budget_deferred',
+                                     'age_s', 'path_m', 'xy_m', 'rotation_deg', 'max_xy_m', 'max_rotation_deg',
                                      'retained_hypotheses', 'pending_confirmations', 'region_exclusions',
                                      'motion_available', 'motion_rejected', 'unresolved', 'rival', 'sectors',
                                      'region_wins', 'region_losses', 'regional_margin', 'overlap_gap',
                                      'regional_excluded', 'unreachable', 'support_mask', 'win_mask', 'lidar_mask')}))
+    vetoes = [r for r in records if r['event'] == 'LOC_RELOCALIZATION_ODOMETRY_VETO']
     return dict(records=records[-20:], latest=records[-1] if records else None,
+                latest_odometry_veto=vetoes[-1] if vetoes else None,
                 retained_counts=dict(Counter(r['reason'] or r['event'] for r in records)),
                 limitation='只统计保留日志。新检索支持不等于外部真值；推进假设不是新检索。暂缓接受不等于跟踪故障。')
 
@@ -2114,6 +2154,7 @@ def analyze(path, process, selection, warnings, log_mb=32, bag_mb=128):
                 latest_age_sec=age, current_findings=current_findings, runtime_build=build,
                 match_snapshots=snapshots,
                 static_hold=static_hold_report(context),
+                imu_static_check=logged_limits.get('_imu_static_check', {}),
                 relocalization_acceptance=relocalization_acceptance_report(context),
                 runtime_dtc=logged_limits.get('_runtime_dtc'),
                 output_schedule=dict(logged_limits.get('_output_schedule', {})),

@@ -24,6 +24,7 @@
 #include "core/localization/lidar_loc/regional_geometry.h"
 #include "core/localization/lidar_loc/motion_reachability.h"
 #include "core/localization/lidar_loc/raw_motion_guard.h"
+#include "core/localization/lidar_loc/recovery_odometry.h"
 #include "core/localization/localization_result.h"
 #include "core/localization/point_to_plane_registration.h"
 #include "core/maps/tiled_map.h"
@@ -556,6 +557,9 @@ class LidarLoc {
     std::int64_t current_match_started_steady_ns_ = 0;  ///< 本次 ProcessCloud 开始的 steady_clock 时间（ns），接受匹配后才对外提交。
     double last_timestamp_ = 0;     ///< 上次更新状态的传感器时间（s）。
 
+    RecoveryStream recovery_stream_;  ///< 只在前端取帧线程更新。
+    RecoveryOdometry recovery_odometry_;
+    RecoveryEvidence recovery_evidence_;
     RawMotionGuard raw_motion_guard_;  ///< 仅保留通过全部检查的原始地图匹配与同期 LO 的关系。
     bool last_lo_pose_set_ = false;  ///< 是否已有上一帧 LIO 相对位姿。
     bool current_lo_pose_set_ = false;  ///< 当前帧是否找到对应 LIO 位姿。

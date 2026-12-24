@@ -19,7 +19,7 @@ using Clock = RelocalizationChannel::Clock;
 using namespace std::chrono_literals;
 using Pose = std::array<double, 7>;
 constexpr std::size_t kMaxPoints = 500000;
-constexpr std::uint64_t kProtocol = 0x4c4f435f49504302ULL;
+constexpr std::uint64_t kProtocol = 0x4c4f435f49504303ULL;
 
 // 只在本机同一构建的父子进程之间传输固定大小、无指针的数据。
 struct Request {
@@ -27,6 +27,7 @@ struct Request {
     double timestamp = 0;
     Pose odometry{};
     ReachabilityEvidence motion{};
+    RecoveryEvidence recovery{};
     bool ever_localized = false;
 };
 struct Response {
@@ -105,6 +106,7 @@ bool LidarLoc::RunIsolatedAttempt(const CloudPtr& input, std::uint64_t generatio
     request.odometry = Encode(current_lo_pose_);
     request.ever_localized = evidence_ever_localized_;
     request.motion = motion_evidence_;
+    request.recovery = recovery_evidence_;
     Response result;
     const auto deadline = Clock::now() + std::chrono::duration<double>(
         std::min(8.0, options_.relocalization_confirmation_max_interval_));
@@ -137,6 +139,8 @@ bool LidarLoc::RunIsolatedAttempt(const CloudPtr& input, std::uint64_t generatio
         (options_.enable_relocalization_map_consistency_ &&
             (!summary.map_consistency_evaluated || !summary.map_consistency_passed)))
         return reject("invalid_result");
+    if (recovery_evidence_.Compare(current_timestamp_, generation, pose).conflict())
+        return reject("lio_motion_conflict");
     map_->LoadOnPose(pose);
     if (!UpdateGlobalMap()) return reject("selected_target_unavailable");
     if (!fresh()) return reject("stale_result");
@@ -162,6 +166,7 @@ bool LidarLoc::ServeRelocalization(RelocalizationChannel& channel) {
         current_lo_pose_set_ = true;
         current_timestamp_ = request.timestamp;
         lio_health_generation_.store(request.generation);
+        recovery_evidence_ = request.recovery;
         evidence_ever_localized_ = request.ever_localized;
         motion_evidence_ = request.ever_localized && request.motion.stamp == request.timestamp
                                ? request.motion : ReachabilityEvidence{};

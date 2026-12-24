@@ -90,6 +90,11 @@ struct LidarLocRegressionAccess {
         loc.options_.motion_validation_ = true;
         loc.evidence_ever_localized_ = true;
     }
+    static void RecoveryFrame(LidarLoc& loc, double stamp, double predicted_x) {
+        loc.evidence_ever_localized_ = true;
+        loc.recovery_evidence_ = {stamp, 370., 1500., predicted_x, 0., {1., 0., 0., 0.},
+                                  loc.lio_health_generation_.load(), true};
+    }
     static int WorkerVotes(const LidarLoc& loc) {
         // The pending window belongs to the worker. Read its response, not the parent's pending state.
         return loc.last_match_stats_.relocalization_confirmation_count;
@@ -171,6 +176,23 @@ int main(int argc, char** argv) {
         {std::ofstream f(folder/"index.txt");f<<"0 0 0\n0 0 0 "<<(folder/"0.pcd").string()<<"\n# functional points\n";}
         const auto prepare=[&](loc::LidarLoc& x){return A::Prepare(x,map,folder.string());};
         { loc::LidarLoc x; prepare(x); A::CheckWorkerTarget(x); }
+        // 与同一处完美几何匹配的连续候选，也不能跨越一帧独立里程计反证拼票。
+        for (bool isolated : {false, true}) {
+            loc::LidarLoc x;
+            prepare(x);
+            if (isolated) A::Start(x, folder.string());
+            A::RecoveryFrame(x, 420., 2.);
+            Require(!A::Attempt(x, scan, 420.) && A::WorkerVotes(x) == 1, "正确候选先得一票");
+            for (double t : {420.1, 420.2}) {
+                A::RecoveryFrame(x, t, 238.);
+                Require(!A::Attempt(x, scan, t) && A::Reason(x) == "lio_motion_conflict" &&
+                        A::WorkerVotes(x) == 0, "连续错误候选应清空已有支持");
+            }
+            A::RecoveryFrame(x, 420.3, 2.);
+            Require(!A::Attempt(x, scan, 420.3) && A::WorkerVotes(x) == 1, "恢复后必须重新收集支持");
+            A::RecoveryFrame(x, 420.4, 2.);
+            Require(A::Attempt(x, scan, 420.4) && A::Released(x), "独立两次正确支持后恢复");
+        }
         // End-to-end parent/worker request. Reuse the same child and the same
         // three-plane map throughout. Only the wheel evidence changes.
         for (bool compete : {true, false}) {

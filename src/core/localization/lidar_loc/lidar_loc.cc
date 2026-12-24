@@ -703,6 +703,7 @@ ImplementEchoFrame LidarLoc::CaptureImplementFrame(const LaserMapping& lio, cons
     f.health_generation = lio_health_generation_.load();
     f.healthy = state.pose_is_ok_ && state.lidar_odom_reliable_ && lio.IsTrackingHealthy() &&
                 std::abs(f.stamp - lio.GetLastFrameEndTime()) < 1e-4;
+    f.recovery = recovery_stream_.Push(f.stamp, state.GetPose(), f.health_generation, f.healthy);
     if (!implement_filter_.Enabled()) return f;
     if (ImplementAnglesEnabled()) f.inputs = implement_inputs_.At(f.stamp);
     const SE3 imu_from_lidar(Quatd(lio.GetLidarToImuRotation()).normalized(), lio.GetLidarToImuTranslation());
@@ -935,6 +936,14 @@ bool LidarLoc::InitWithFP(CloudPtr input, const SE3& fp_pose) {
     CloudPtr output_cloud(new PointCloudType);
     // loc_inited_ = YawSearch(pose_esti, fitness_score, input, output_cloud);
     loc_inited_ = Localize(pose_esti, fitness_score, input, output_cloud);
+    if (loc_inited_ && recovery_evidence_.Compare(current_timestamp_, lio_health_generation_.load(),
+                                                  pose_esti).conflict()) {
+        loc_inited_ = false;
+        last_match_stats_.success = false;
+        last_match_stats_.relocalization_reason = "lio_motion_conflict";
+        pending_relocalization_ = PendingRelocalization{};
+        relocalization_hypotheses_.clear();
+    }
     if (loc_inited_ && !ValidateRelocalizationMapConsistency(input, pose_esti)) {
         overlap_observer_.ResetContinuity();
         loc_inited_ = false;
@@ -1188,6 +1197,9 @@ bool LidarLoc::CommitRelocalization(const SE3& refined_pose, double refinement_s
     current_abs_pose_ = refined_pose;
     last_abs_pose_ = refined_pose;
     motion_history_.Reset();
+    if (current_lo_pose_set_ && lio_confirmation_healthy_.load() && summary.map_consistency_passed) {
+        recovery_odometry_.Anchor(current_timestamp_, refined_pose, lio_health_generation_.load());
+    }
     // [loc-confirmation-commit]
     last_abs_pose_set_ = true;
     current_score_ = refinement_score;
@@ -1698,6 +1710,7 @@ bool LidarLoc::TryGlobalRelocalization(const CloudPtr& input) {
 
     LOG(INFO) << "event=LOC_RELOCALIZATION_COMPARISON 重定位候选比较完成 fresh_candidates=" << fresh_candidate_count
               << " region_exclusions=" << regional_wins
+              << " lo_continuous=" << recovery_evidence_.valid
               << " motion_available=" << (motion_evidence_.stamp > 0 && motion_evidence_.stamp == current_timestamp_)
               << " motion_rejected=" << motion_rejected
               << " unresolved=" << ambiguous
@@ -1721,6 +1734,22 @@ bool LidarLoc::TryGlobalRelocalization(const CloudPtr& input) {
         pending_relocalization_ = PendingRelocalization{};
         relocalization_hypotheses_.clear();
         return defer("lio_health_changed");
+    }
+    // 同一路段的重复结构可能连续赢得几何投票。跨失锁比较独立的相对运动，
+    // 仅否决明显冲突的第一名，不将第二名晋升为真值，也不把里程计计为一票。
+    if (has_match) {
+        const auto check = recovery_evidence_.Compare(current_timestamp_, attempt_health_generation, winner->pose);
+        if (check.conflict()) {
+            pending_relocalization_ = PendingRelocalization{};
+            relocalization_hypotheses_.clear();
+            LOG(WARNING) << "event=LOC_RELOCALIZATION_ODOMETRY_VETO 重定位与连续激光惯性里程计冲突"
+                         << " candidate=" << candidates[winner->index].candidate_id
+                         << " age_s=" << recovery_evidence_.age << " path_m=" << recovery_evidence_.path
+                         << " xy_m=" << check.xy << " rotation_deg=" << check.degrees
+                         << " max_xy_m=" << check.max_xy << " max_rotation_deg=" << check.max_degrees
+                         << " sensor_stamp=" << std::setprecision(17) << current_timestamp_;
+            return defer("lio_motion_conflict");
+        }
     }
     // 竞争历史只提供反证，确认次数只认不同扫描上的唯一新检索。历史推进不续期。
     const bool truncated = (compete && !untested_history.empty()) ||
@@ -2276,6 +2305,7 @@ bool LidarLoc::ConsumeIntegrationReset(const ImplementEchoFrame& frame) {
     if (frame.integration_reset_generation <= seen_integration_reset_) return false;
     seen_integration_reset_ = frame.integration_reset_generation;
     raw_motion_guard_.Reset();
+    recovery_odometry_.Reset();
     return options_.reacquire_after_lio_reset_ && loc_inited_ && RelocalizationReady();
 }
 
@@ -2289,6 +2319,7 @@ void LidarLoc::Align(const CloudPtr& input, const ImplementEchoFrame& echo_frame
         RequestGlobalRelocalization();
     }
     if (overlap_reset_requested_.exchange(false)) {
+        recovery_odometry_.Reset();
         raw_motion_guard_.Reset();
         overlap_observer_.ResetContinuity();
         implement_filter_.Reset();
@@ -2339,6 +2370,11 @@ void LidarLoc::Align(const CloudPtr& input, const ImplementEchoFrame& echo_frame
                              std::chrono::milliseconds(500));
     frame_profiling_.assign_pose = assign_pose_profile_timer.Stop();
 
+    // 普通地图失锁不打断激光惯性轨迹。显式重置、断帧或 LIO 健康代次改变则清除历史。
+    recovery_evidence_ = recovery_odometry_.Observe(
+        current_time, current_lo_pose_, lio_health_generation_.load(),
+        lo_pose_assigned && current_lo_pose_set_ && lio_confirmation_healthy_.load() && echo_frame.healthy,
+        echo_frame.recovery);
     raw_motion_guard_.BeginFrame(current_time);
     if (!loc_inited_ || parking_ || !lo_pose_assigned) {
         implement_filter_.Reset();
@@ -2375,6 +2411,14 @@ void LidarLoc::Align(const CloudPtr& input, const ImplementEchoFrame& echo_frame
         if (!profiling::ReduceNonessentialOverhead()) LOG(INFO) << "event=LOC_INITIALIZING 正在初始化激光定位";
         SetInitRltState();
         last_match_stats_ = MatchStats{};
+
+        // 队列里旧代次的扫描不能为新一轮重定位提供支持。
+        if (echo_frame.stamp > 0 && (!echo_frame.healthy ||
+            echo_frame.health_generation != lio_health_generation_.load() ||
+            std::abs(echo_frame.stamp - current_time) >= .005)) {
+            last_match_stats_.relocalization_reason = "stale_lio_frame";
+            return;
+        }
 
         if (initial_pose_set_) {
             // 尝试在给定点初始化
@@ -2657,6 +2701,12 @@ void LidarLoc::Align(const CloudPtr& input, const ImplementEchoFrame& echo_frame
         loc_success = consistency.passed;
     }
     if (loc_success && lo_pose_assigned) raw_motion_guard_.Accept(res_of_lo, current_lo_pose_);
+    if (loc_success && lo_pose_assigned && lidar_loc_odom_valid && lio_confirmation_healthy_.load() &&
+        last_match_stats_.map_consistency_evaluated && last_match_stats_.map_consistency_passed &&
+        last_match_stats_.map_overlap_ratio >= options_.relocalization_min_overlap_ratio_ &&
+        fitness_score >= options_.min_tracking_confidence_) {
+        recovery_odometry_.Anchor(current_time, res_of_lo, lio_health_generation_.load());
+    }
     // [loc-tracking-acceptance]
     last_match_stats_.success = loc_success;
     // 在失败回退前记录实际检查的位姿；保存和地图裁剪由写入器负责。

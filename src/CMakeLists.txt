@@ -146,6 +146,9 @@ if(BUILD_TESTING)
         COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/scripts/test_match_failure_birdseye.py)
     add_test(NAME diagnose_localization_test
         COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/scripts/test_diagnose_localization.py)
+    # Synthetic scorer tests only. Field MCAPs stay outside the source checkout.
+    add_test(NAME localization_regression_gate_test
+        COMMAND ${Python3_EXECUTABLE} -s -m unittest discover -s ${PROJECT_SOURCE_DIR}/scripts/localization_regression)
     add_test(NAME diagnostic_summary_test
         COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/scripts/test_diagnostic_summary.py)
     add_test(NAME radar_input_diagnostics_test
@@ -248,6 +251,14 @@ if(BUILD_TESTING)
     add_executable(relocalization_confirmation_test test/relocalization_confirmation_test.cc)
     target_link_libraries(relocalization_confirmation_test ${PROJECT_NAME}.libs ${third_party_libs})
     add_test(NAME relocalization_confirmation_test COMMAND $<TARGET_FILE:relocalization_confirmation_test>)
+
+    add_executable(imu_stationarity_test test/imu_stationarity_test.cc)
+    target_link_libraries(imu_stationarity_test ${PROJECT_NAME}.libs ${third_party_libs})
+    add_test(NAME imu_stationarity_test COMMAND $<TARGET_FILE:imu_stationarity_test>)
+
+    add_executable(recovery_odometry_test test/recovery_odometry_test.cc)
+    target_link_libraries(recovery_odometry_test ${PROJECT_NAME}.libs ${third_party_libs})
+    add_test(NAME recovery_odometry_test COMMAND $<TARGET_FILE:recovery_odometry_test>)
 
     add_executable(eskf_update_velocity_gate_test test/eskf_update_velocity_gate_test.cc)
     target_link_libraries(eskf_update_velocity_gate_test ${PROJECT_NAME}.libs ${third_party_libs})

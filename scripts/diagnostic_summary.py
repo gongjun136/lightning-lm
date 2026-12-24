@@ -670,6 +670,7 @@ def build_summary(report):
         'map_overlap_policy': clean(d(d(report.get('overlap_observations')).get('policy'))),
         'overlap_observations': clean(d(report.get('overlap_observations'))),
         'static_hold': clean(d(report.get('static_hold'))),
+        'imu_static_check': clean(d(report.get('imu_static_check'))),
         'lio_point_budget_policy': clean(d(report.get('lio_point_budget_policy'))),
         'relocalization_acceptance': clean(d(report.get('relocalization_acceptance'))),
         'details': {'thresholds': thresholds, 'collector_totals': report.get('collector_totals'),
@@ -933,6 +934,30 @@ def render_text(s, color=False):
         out.append('前端预算配置：正常最高 %s 点，初始化/恢复 %s 点（0 为不封顶）；全部来源=%s；查询点数受此上限裁剪=%s；不是实时性能验收' % (
             fmt(budget.get('normal_max_points')), fmt(budget.get('recovery_max_points')),
             fmt(budget.get('recovery_all_sources')), fmt(budget.get('query_points_capped'))))
+    checks = d(s.get('imu_static_check'))
+    check = d(checks.get('latest'))
+    if check:
+        evidence = d(check.get('evidence'))
+        state = {True: '通过', False: '未通过'}.get(check.get('passed'), '结果未记录')
+        detail = '位移 %s，转角 %s，平面残差 %s' % (
+            fmt(evidence.get('offset_m'), 'm'), fmt(evidence.get('angle_rad'), 'rad'),
+            fmt(evidence.get('rms_m'), 'm'))
+        if evidence.get('imu_stable') == 0:
+            detail = 'IMU 分段均值不稳定，跳过雷达检查'
+        elif evidence.get('observable') == 0:
+            detail = '雷达几何约束不足，无法判断静止'
+        out.append('启动静止检查在已读日志中有 %s 个窗口，拒绝 %s 个。最近一次 %s %s，%s' % (
+            fmt(checks.get('observed_count')), fmt(checks.get('rejected_count')),
+            txt(check.get('time')), state, detail))
+    veto = d(d(s.get('relocalization_acceptance')).get('latest_odometry_veto'))
+    if veto:
+        values = d(veto.get('values'))
+        out.append('最近一次里程计否决重定位候选 %s，时间 %s。与连续激光惯性里程计的位置差 %s（上限 %s），'
+                   '角度差 %s（上限 %s），累计行程 %s，间隔 %s。单次否决无法证明候选的真实误差。' % (
+                       fmt(values.get('candidate')), txt(veto.get('time')), fmt(values.get('xy_m'), 'm'),
+                       fmt(values.get('max_xy_m'), 'm'), fmt(values.get('rotation_deg'), '°'),
+                       fmt(values.get('max_rotation_deg'), '°'), fmt(values.get('path_m'), 'm'),
+                       fmt(values.get('age_s'), 's')))
     hold = d(d(s.get('static_hold')).get('latest'))
     if hold:
         evidence = d(hold.get('evidence'))
