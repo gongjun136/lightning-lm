@@ -3,6 +3,7 @@
 //
 
 #include "core/lio/eskf.hpp"
+#include "core/lio/pose_information.h"
 #include "core/lightning_math.hpp"
 
 #include <Eigen/Cholesky>
@@ -428,8 +429,9 @@ void ESKF::Update(ESKF::ObsType obs, const double& R) {
         // 如果使用Anderson加速且不是第一次迭代(i > -1)，并且当前是Lidar相关观测，
         // 且当前残差比上一次残差大1%以上，说明迭代可能发散，需要回退
 
-        if (custom_obs_model_.valid_ == false) {
-            x_ = last_x;
+        if (!custom_obs_model_.valid_) {
+            // 即使首轮有效，后续重线性化失败时也要成对恢复预测状态和协方差。
+            x_ = start_x;
             P_ = P_propagated;
             return;
         }
@@ -440,11 +442,6 @@ void ESKF::Update(ESKF::ObsType obs, const double& R) {
             break;        // 跳出当前迭代循环，停止继续迭代
         }
         iterated_num += 1;
-
-        // 理论上上面valid=false已经return了，这里保留continue兼容早期逻辑。
-        if (!custom_obs_model_.valid_) {
-            continue;
-        }
 
         if (i == -1) {
             // 第一次迭代：记录初始残差作为收敛判断的基准
@@ -493,46 +490,23 @@ void ESKF::Update(ESKF::ObsType obs, const double& R) {
         }
 
         // 阶段 4：求解可观方向的信息更新。
-        // 观测函数返回的是6维位姿约束的信息形式：
-        // HTH = H^T H，HTr = H^T r。先做对称化，避免并行累加或数值误差导致特征分解不稳定。
-        Mat6d HTH = custom_obs_model_.HTH_;
-        Vec6d HTr = custom_obs_model_.HTr_;
-        Mat6d HTH_sym = 0.5 * (HTH + HTH.transpose());
-
-        // 对观测信息矩阵做特征分解，用特征值大小判断哪些方向可观、哪些方向退化。
-        // 例如长直走廊中，某些平移/旋转方向可能缺乏几何约束，直接更新会过度相信不可靠残差。
-        Eigen::SelfAdjointEigenSolver<Mat6d> eigen_solver(HTH_sym);
-        if (eigen_solver.info() != Eigen::Success) {
-            LOG(WARNING) << "event=ESKF_DECOMPOSITION_FAILED ESKF 观测信息矩阵分解失败";
+        const bool is_lidar_update = obs == ObsType::LIDAR || obs == ObsType::WHEEL_SPEED_AND_LIDAR;
+        Mat6d HTH_eff;
+        Vec6d HTr_eff;
+        const int rank = lio::ProjectPoseInformation(custom_obs_model_.HTH_, custom_obs_model_.HTr_,
+                                                     options_.degeneracy_threshold_ratio_, is_lidar_update,
+                                                     HTH_eff, HTr_eff);
+        if (rank < 0 || (is_lidar_update && rank == 0)) {
+            LOG(WARNING) << "event=ESKF_DECOMPOSITION_FAILED 观测信息无效或无可观方向 rank=" << rank;
             debug_event::EmitThrottled(
                 "eskf_observation_decomposition_failed",
-                "ESKF 观测信息分解失败，已拒绝该观测",
+                "观测信息无效或无可观方向，已回退至预测状态",
                 std::chrono::seconds(1));
-            continue;
+            x_ = start_x;
+            P_ = P_propagated;
+            return;
         }
-
-        const Vec6d eigen_values = eigen_solver.eigenvalues();
-        const Mat6d eigen_vectors = eigen_solver.eigenvectors();
-        const double max_eigen_value = std::max(1e-12, eigen_values.maxCoeff());
-        const double degeneracy_threshold = max_eigen_value * options_.degeneracy_threshold_ratio_;
-
-        // LOG(INFO) << "eigen values of HTH: " << eigen_values.transpose();
-
-        Vec6d observable_mask = Vec6d::Zero();
-        int nullity = 0;
-        // 特征值相对最大特征值太小的方向被认为是退化方向，后面会被投影掉。
-        for (int k = 0; k < observable_mask.size(); ++k) {
-            if (eigen_values(k) > degeneracy_threshold) {
-                observable_mask(k) = 1.0;
-            } else {
-                nullity++;
-            }
-        }
-
-        // 投影矩阵只保留可观方向。HTH_eff/HTr_eff是退化处理后的有效观测信息。
-        const Mat6d observable_projector = eigen_vectors * observable_mask.asDiagonal() * eigen_vectors.transpose();
-        const Mat6d HTH_eff = observable_projector * HTH_sym * observable_projector;
-        const Vec6d HTr_eff = observable_projector * HTr;
+        const int nullity = pose_obs_dim_ - rank;
 
         // Solve the information-form update with symmetric LDLT factorizations.
         // Explicit matrix inverses amplify round-off and produced architecture-dependent
@@ -620,7 +594,6 @@ void ESKF::Update(ESKF::ObsType obs, const double& R) {
         // 迭代误差状态更新公式。
         // K_r来自当前观测残差，(K_H-I)dx_current用于把先验误差项带入当前线性化点。
         const bool lidar_update_pose_only = options_.lidar_update_pose_only_ && obs == ObsType::LIDAR;
-        const bool is_lidar_update = obs == ObsType::LIDAR || obs == ObsType::WHEEL_SPEED_AND_LIDAR;
         const bool check_velocity_step = options_.max_update_velocity_step_ > 0.0;
         const bool allow_lidar_pose_only_fallback = is_lidar_update && check_velocity_step;
         const StateVecType dx_linearization = dx_current;
@@ -698,11 +671,10 @@ void ESKF::Update(ESKF::ObsType obs, const double& R) {
             }
         }
 
-        // check nan
-        for (int j = 0; j < state_dim_; ++j) {
-            if (std::isnan(dx_current(j, 0))) {
-                return;
-            }
+        if (!dx_current.allFinite()) {
+            x_ = start_x;
+            P_ = P_propagated;
+            return;
         }
 
         // Vec3d dv = dx_current.middleRows(NavState::kVelIdx, NavState::kBlockDim);

@@ -1,4 +1,5 @@
 #include "core/lio/eskf.hpp"
+#include "core/lio/pose_information.h"
 #include "common/imu_body_velocity.h"
 #include "core/lio/imu_processing.hpp"
 
@@ -671,9 +672,82 @@ bool ForwardSpeedUsesLeverArm() {
     filter.PredictTo(10.004, ESKF::ProcessNoiseType::Identity(), Vec3d::Zero(), Vec3d::Zero());
     return filter.GetX().prediction_gyro_timestamp_ == 10.005 && CovarianceIsPositiveSemidefinite(filter.GetP());
 }
+
+bool PoseInformationRetainsMetricConstraints() {
+    using namespace lightning;
+    Mat6d h = Mat6d::Zero(), info;
+    Vec6d g = Vec6d::Zero(), r;
+    const auto rank = [&](bool lidar = true) {
+        return lio::ProjectPoseInformation(h, g, 1e-3, lidar, info, r);
+    };
+    h.diagonal() << 50., 120., 830., 160000., 130000., 5000.;
+    g[0] = 2.5;
+    // The unscaled system would lose both horizontal constraints.
+    if (rank(false) != 4 || rank() != 6 || !info.isApprox(h) || !r.isApprox(g)) return false;
+    h(0, 0) = 1e-6;
+    if (rank() != 5 || info.row(0).norm() > 1e-12 || std::abs(r[0]) > 1e-12) return false;
+    // A single plane couples yaw and translation. Project both terms back to physical units.
+    g << 1., 0., 0., 0., 0., 10.;
+    h = g * g.transpose();
+    if (rank() != 1 || !info.isApprox(h) || !r.isApprox(g)) return false;
+    h.setZero();
+    if (rank() != 0 || !info.isZero() || !r.isZero()) return false;
+    h(0, 0) = -1.;
+    if (rank() >= 0) return false;
+    h(0, 0) = std::numeric_limits<double>::quiet_NaN();
+    return rank() < 0;
+}
+
+bool FailedRelinearizationRestoresPrior() {
+    using namespace lightning;
+    ESKF filter;
+    auto options = MakeCrossCoupledLidarOptions();
+    options.max_update_velocity_step_ = 100.;
+    int calls = 0;
+    bool saw_correction = false;
+    const auto observe = options.lidar_obs_func_;
+    options.lidar_obs_func_ = [&](NavState& state, ESKF::CustomObservationModel& obs) {
+        if (++calls == 1) {
+            observe(state, obs);
+        } else {
+            saw_correction = state.vel_.norm() > 1.;
+            obs.valid_ = false;
+        }
+    };
+    filter.Init(options);
+    SetCrossCoupledCovariance(filter);
+    const auto p = filter.GetP();
+    const auto x = filter.GetX();
+    filter.Update(ESKF::ObsType::LIDAR, 1.);
+    return calls == 2 && saw_correction && !filter.LastUpdateAccepted() &&
+           filter.GetP().isApprox(p) && filter.GetX().boxminus(x).isZero();
+}
+
+bool EmptyLidarInformationRestoresPrior() {
+    using namespace lightning;
+    ESKF filter;
+    ESKF::Options options = MakeCrossCoupledLidarOptions();
+    options.lidar_obs_func_ = [](NavState&, ESKF::CustomObservationModel& obs) {
+        obs.valid_ = true;
+        obs.HTH_.setZero();
+        obs.HTr_.setOnes();
+        obs.lidar_residual_mean_ = 1.;
+    };
+    filter.Init(options);
+    SetCrossCoupledCovariance(filter);
+    const auto p = filter.GetP();
+    const auto x = filter.GetX();
+    filter.Update(ESKF::ObsType::LIDAR, 1.);
+    return !filter.LastUpdateAccepted() && filter.GetP().isApprox(p) && filter.GetX().boxminus(x).isZero();
+}
 }  // namespace
 
 int main() {
+    if (!PoseInformationRetainsMetricConstraints() || !EmptyLidarInformationRestoresPrior() ||
+        !FailedRelinearizationRestoresPrior()) {
+        std::cerr << "metric lidar observability test failed" << std::endl;
+        return 1;
+    }
     if (!ForwardSpeedUsesLeverArm()) {
         std::cerr << "lever-arm observation/epoch test failed" << std::endl;
         return 1;
