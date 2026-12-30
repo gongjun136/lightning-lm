@@ -56,6 +56,9 @@ def make_plan(vehicle, profile, lidar_count=4, allow_missing_can=False, require_
     elif rules["cgi430"] == "optional":
         optional.update(cgi)
     else:
+        for frame_id in topology.get("optional_cgi_frames", ()):
+            topic = "/cgi430/" + CONFIG["cgi_frames"][frame_id][0]
+            optional[topic] = cgi.pop(topic)
         required.update(cgi)
     if rules["debug"]:
         optional.update(CONFIG["debug_outputs"])

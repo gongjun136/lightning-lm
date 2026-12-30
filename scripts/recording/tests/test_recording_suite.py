@@ -8,7 +8,10 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 import zlib
 
 import yaml
@@ -17,13 +20,16 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 import manifest
 import mcap_reader
+import preflight
 from quality import inspect_session, BOOM, STEER, WHEEL, EPOCH
+import recorder
 from topics import CAN, FRAME_IDS, make_plan
 import wire
 from wire import NS, MS
 
 T0 = 1_790_000_000 * NS
 CDR = b"\x00\x01\x00\x00"
+OPTIONAL_CGI = {"/cgi430/vehicle/acceleration": 809, "/cgi430/vehicle/angular_rate": 812}
 
 
 def pack(fmt, *args):
@@ -130,22 +136,24 @@ def messages(plan, issue):
         yield T0, "/cgi430/time_sync_status", CDR + string(b'{"timestamp_mode":"gps_utc"}\0')
 
 
-def fixture(session, issue="", reference=False, allow=False):
-    plan = make_plan(0 if reference else 1, "reference" if reference else "regression",
-                     allow_missing_can=allow)
+def fixture(session, issue="", reference=False, allow=False, *, plan=None, missing=(), silent=()):
+    if plan is None:
+        plan = make_plan(0 if reference else 1, "reference" if reference else "regression",
+                         allow_missing_can=allow)
     bag = session / "bag"
     bag.mkdir(parents=True)
-    events = sorted(messages(plan, issue))
+    types = {t: msg for t, msg in plan["types"].items() if t not in missing}
+    events = sorted(event for event in messages(plan, issue) if event[1] in types and event[1] not in silent)
     counts = Counter(topic for _, topic, _ in events)
     slices = [0, len(events) // 3, len(events) * 2 // 3, len(events)]
-    shards = [shard(bag / f"bag_{n}.mcap", events[slices[i]:slices[i + 1]], plan["types"], enc)
+    shards = [shard(bag / f"bag_{n}.mcap", events[slices[i]:slices[i + 1]], types, enc)
               for i, (n, enc) in enumerate(((2, ""), (10, "zstd"), (11, "bare")))]
     info = dict(storage_identifier="mcap", starting_time=shards[0]["starting_time"],
                 duration=dict(nanoseconds=events[-1][0] - events[0][0]), message_count=len(events),
                 relative_file_paths=[f["path"] for f in shards], files=shards,
                 topics_with_message_count=[dict(
                     topic_metadata=dict(name=t, type=msg, serialization_format="cdr"),
-                    message_count=counts[t]) for t, msg in plan["types"].items()])
+                    message_count=counts[t]) for t, msg in types.items()])
     save_metadata(session, info)
     for name in manifest.EVIDENCE:
         (session / name).write_text("{}\n")
@@ -154,6 +162,7 @@ def fixture(session, issue="", reference=False, allow=False):
                    source_host="sensor", source_path="/recording", purpose="localization",
                    forced_shutdown=False, returncode=0, ready=True,
                    topics={WHEEL: dict(discovered=True, count=10), BOOM: dict(discovered=True)})
+    capture["topics"].update({t: dict(discovered=True, count=0) for t in silent})
     (session / "capture.metadata.json").write_text(json.dumps(capture))
     return info
 
@@ -182,7 +191,9 @@ class Profiles(unittest.TestCase):
                     if profile in ("reference", "regression"):
                         self.assertTrue(set(CAN) <= set(plan["required"]))
                         if vehicle == 0:
-                            self.assertEqual(sum(n.startswith("/cgi430/") for n in plan["required"]), 20)
+                            self.assertEqual(sum(n.startswith("/cgi430/") for n in plan["required"]), 18)
+                            self.assertEqual({t: FRAME_IDS[t] for t in plan["optional"]}, OPTIONAL_CGI)
+                            self.assertFalse(set(plan["required"]) & set(plan["optional"]))
                     if profile == "debug":
                         self.assertIn("/safety/throstle", plan["optional"])
                         self.assertIn("/diagnostics/heartbeat/livox_front", plan["optional"])
@@ -217,6 +228,57 @@ class QualityTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.session = self.root / "localization_20261230_102003"
+
+    def test_cgi_check_record_and_qa(self):
+        for profile in ("reference", "regression"):
+            plan = make_plan(0, profile)
+            required = [t for t in plan["types"] if t.startswith("/cgi430/") and t not in OPTIONAL_CGI]
+            self.assertEqual(len(required), 18)
+            # 两路可选帧均无输出，分别模拟无发布者和已发现但消息数为零。
+            cases = [(set(OPTIONAL_CGI), set()), (set(), set(OPTIONAL_CGI))]
+            cases.extend(({topic}, set()) for topic in required)
+            for i, (missing, silent) in enumerate(cases):
+                with self.subTest(profile=profile, missing=missing, silent=silent):
+                    session = self.root / profile / str(i)
+                    fixture(session, plan=plan, missing=missing, silent=silent)
+                    blocked = missing.intersection(required)
+                    monitor = preflight.Monitor(plan)
+                    for topic in plan["types"]:
+                        if topic in silent:
+                            monitor.topics[topic]["discovered"] = True
+                        elif topic not in missing:
+                            for n in (0, 1):
+                                monitor.receive(topic, T0 + n, 1., T0)
+                    report = monitor.report(1.)
+                    self.assertEqual(set(report["missing_required"]), blocked)
+                    self.assertEqual(set(report["missing_optional"]), (missing | silent) - blocked)
+
+                    # scan_written 等待必录消息落盘。合成分片不会增长，只扫描一次。
+                    stop = threading.Event()
+                    with patch.object(stop, "wait", side_effect=lambda _: stop.set()):
+                        written = recorder.scan_written(session / "bag", plan["types"], plan["required"], stop)
+                    self.assertEqual(set(plan["required"]) - written.keys(), blocked)
+                    for full in (False, True):
+                        qa = inspect_session(session, full)
+                        self.assertFalse(qa["integrity_errors"])
+                        self.assertEqual(qa["passed"], not blocked)
+                        if blocked:
+                            self.assertTrue(blocked <= qa["errors"].keys())
+                        else:
+                            self.assertEqual(qa["optional_issues"], report["missing_optional"])
+                            self.assertEqual(qa["complete_regression"], profile == "regression")
+
+    def test_recorder_subscribes_to_optional_cgi(self):
+        for profile in ("reference", "regression"):
+            plan = make_plan(0, profile)
+            args = SimpleNamespace(output_root=self.root, duration_seconds=1, site="test", notes="", purpose=profile)
+            report = dict(storage=dict(root=str(self.root), mount=str(self.root)), fastdds=dict(sha256="abc"),
+                          vehicle_config_sha256="def", topics=preflight.Monitor(plan).topics)
+            with patch.object(recorder, "storage_check"):
+                _, capture = recorder.new_session(args, plan, report)
+            for topic in OPTIONAL_CGI:
+                self.assertEqual(capture["recorder_command"].count(topic), 1)
+                self.assertIn(topic, capture["plan"]["qos"])
 
     def test_end_to_end(self):
         fixture(self.session, reference=True)

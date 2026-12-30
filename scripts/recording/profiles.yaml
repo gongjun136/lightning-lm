@@ -4,6 +4,8 @@ vehicles:
     layout: MASTER AND SLAVE
     receivers: [master/eth3, master/eth1, master/eth2, slave/eth3]
     cgi430: slave/can1
+    # reference 和 regression 仍订阅这两路车体惯性帧，设备无输出时允许录制。
+    optional_cgi_frames: [809, 812]
   1:
     domain_id: 43
     layout: MASTER
