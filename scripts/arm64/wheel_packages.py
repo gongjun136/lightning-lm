@@ -21,7 +21,8 @@ MODULES = {
     "drivers/Livox-SDK": ("Livox-SDK2", "livox_sdk2", ()),
     "drivers/Livox": ("livox_ros_driver2", "livox_ros_driver2_core", ("run_lidar.sh",)),
     "drivers/cgi430": ("cgi430_driver", "cgi430_driver", ("run_cgi430.sh", "run_all.sh")),
-    LOC: ("lightning-lm", "lightning_lm", ("run_loc.sh", "run_all.sh", "diagnose_loc.sh", "setup_orin_cpu.sh")),
+    LOC: ("lightning-lm", "lightning_lm", ("run_loc.sh", "run_all.sh", "diagnose_loc.sh",
+                                          "setup_orin_cpu.sh", "record_sensors.sh")),
 }
 HOOKS = (".colcon_install_layout", "_local_setup_util_sh.py", "local_setup.bash", "local_setup.sh")
 REQUIRED_MSG = {"livox_ros_driver2", "diagnostic_monitor_interfaces", "geosun_msgs", "cgi430_interfaces"}
@@ -219,6 +220,17 @@ def build(install, loc, output, workspace):
                         f"SDK 重复交付 {path}")
             missing = set(BINARIES.get(module, ())) - elf
             require(not missing and elf, f"{module} 缺少 ARM64 产物 {sorted(missing)}")
+            if module == LOC:
+                inner = dest / package / "bin/record_sensors.sh"
+                outer = dest / "bin/record_sensors.sh"
+                require(inner.is_file() and inner.read_bytes() == outer.read_bytes(),
+                        "录包入口与验包版本不一致")
+                require(all(p.stat().st_mode & 0o7777 == 0o755 for p in (inner, outer)),
+                        "录包入口权限必须是 0755")
+                recording = dest / package / "share/lightning_lm/scripts/recording"
+                for name in ("cli.py", "topics.py", "preflight.py", "recorder.py", "quality.py",
+                             "mcap_reader.py", "wire.py", "manifest.py", "transfer.py", "profiles.yaml", "qos.yaml"):
+                    require((recording / name).is_file(), f"录包工具缺少 {name}")
             info = dict(schema=1, component=module, architecture="aarch64", packages=packages,
                         repository=repo, git_sha=commits[repo], commits=commits, elf_count=len(elf))
             (dest / "BUILD_INFO.json").write_text(json.dumps(info, sort_keys=True, indent=2) + "\n")

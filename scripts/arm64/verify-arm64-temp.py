@@ -31,6 +31,8 @@ TESTS = (
 )
 BIN = "install/lightning_lm/lib/lightning_lm/"
 SHARE = "install/lightning_lm/share/lightning_lm/"
+RECORDING = ("cli.py", "topics.py", "preflight.py", "recorder.py", "quality.py", "mcap_reader.py",
+             "wire.py", "manifest.py", "transfer.py", "profiles.yaml", "qos.yaml")
 MAIN = BIN + "run_loc_online"
 LIB = "install/lightning_lm/lib/liblightning_lm.libs.so"
 TARGETS = (MAIN, BIN + "check_localization_inputs", BIN + "export_map_manifest", LIB)
@@ -141,8 +143,10 @@ def verify(root, sha):
                 "scripts/configure_orin_localization_isolation.py",
                 "deploy/sany-loc-rotate.service", "deploy/sany-loc-rotate.timer", "release_meta.env"):
         require(SHARE + key in manifest, "缺少安装树运行文件 " + key)
-    for entry in ("run_loc.sh", "run_all.sh", "diagnose_loc.sh", "setup_orin_cpu.sh"):
+    for entry in ("run_loc.sh", "run_all.sh", "diagnose_loc.sh", "setup_orin_cpu.sh", "record_sensors.sh"):
         require("install/lightning_lm/bin/" + entry in manifest, "缺少定位入口 " + entry)
+    for name in RECORDING:
+        require(SHARE + "scripts/recording/" + name in manifest, "录包工具缺少 " + name)
     for interface in INTERFACES:
         package = interface.split("/")[0]
         for ext in (".msg", ".idl"):
@@ -193,12 +197,32 @@ def check_prefixes(env, install):
             require(install / "lightning_lm" in paths, "AMENT 未加载临时定位包")
 
 
+def check_recording(entry, scratch, env):
+    def run(*args):
+        return subprocess.check_output([entry, *args], cwd=scratch, env=env, text=True, timeout=30)
+
+    require("plan" in run("--help"), "录包帮助缺少 plan")
+    for vehicle, profile, domain in ((0, "regression", 42), (1, "mapping", 43)):
+        plan = json.loads(run("plan", "--vehicle", str(vehicle), "--profile", profile))
+        topics = set(plan["required"])
+        require(plan["vehicle"] == vehicle and plan["profile"] == profile and
+                plan["domain_id"] == domain and plan["lidar_count"] == 4 and
+                "/livox/lidar_192_168_4_143" in topics and topics <= plan["qos"].keys(),
+                f"{vehicle} 号车 {profile} 录包计划异常")
+        if vehicle == 0:
+            require({"/SpeThrCAN4_topic", "/Boom_Bkt_angle", "/Angle_sensor_topic",
+                     "/cgi430/time", "/cgi430/navigation_epoch"} <= topics, "0 号车回归包缺少底盘或参考输入")
+        else:
+            require(not any(name.startswith("/cgi430/") for name in plan["qos"]), "1 号车误录 CGI")
+
+
 def run_checks(root, scratch, *, host_interfaces=False):
     env = dict(PATH="/usr/bin:/bin", LC_ALL="C.UTF-8", HOME=str(scratch), TMPDIR=str(scratch),
                ROS_HOME=str(scratch / ".ros"), ROS_LOG_DIR=str(scratch / "ros-log"),
                ROS_DOMAIN_ID="203", ROS_LOCALHOST_ONLY="1", GLOG_logtostderr="1",
                OMP_NUM_THREADS="2", OPENBLAS_NUM_THREADS="1", PYTHONDONTWRITEBYTECODE="1",
                PYTHONNOUSERSITE="1", XDG_CACHE_HOME=str(scratch / "cache"))
+    check_recording(root / "install/lightning_lm/bin/record_sensors.sh", scratch, env)
     # 普通 setup.bash 可能串联构建时的其他工作区，只叠加本次解包的 local_setup。
     setup = ('set -e; source /opt/ros/humble/setup.bash >/dev/null; '
              'source "$PWD/install/local_setup.bash" >/dev/null; /usr/bin/env -0')

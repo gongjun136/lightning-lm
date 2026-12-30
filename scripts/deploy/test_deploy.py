@@ -23,7 +23,8 @@ import json, os, sys
 keys = ('LIGHTNING_LM_BUILD_WS', 'LIGHTNING_LM_REPO_DIR', 'LIGHTNING_LM_INSTALL_SETUP',
         'LIGHTNING_LM_OUT_ROOT', 'LIGHTNING_LM_CONFIG', 'ROS_DOMAIN_ID', 'SANY_MAP_PATH',
         'AMENT_PREFIX_PATH', 'COLCON_PREFIX_PATH', 'LD_LIBRARY_PATH', 'XDG_RUNTIME_DIR',
-        'DBUS_SESSION_BUS_ADDRESS', 'LIGHTNING_LM_ORIN_DUAL_CORE', 'SANY_VEHICLE_CONFIG')
+        'DBUS_SESSION_BUS_ADDRESS', 'LIGHTNING_LM_ORIN_DUAL_CORE', 'SANY_VEHICLE_CONFIG',
+        'LIGHTNING_LM_BUILD_INFO', 'LIGHTNING_LM_RELEASE_META', 'LIGHTNING_GIT_COMMIT')
 print(json.dumps(dict(name=os.path.basename(sys.argv[0]), args=sys.argv[1:],
                       env={key: os.getenv(key) for key in keys})))
 sys.exit(int(os.getenv('PROBE_RESULT', 0)))
@@ -98,6 +99,45 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(env['LIGHTNING_LM_ORIN_DUAL_CORE'], '1')
         self.assertIsNone(env['LD_LIBRARY_PATH'])
         self.assertIsNone(env['AMENT_PREFIX_PATH'])
+        self.assertFalse(list(self.root.rglob('__pycache__')))
+
+    def test_recording_runtime_and_offline_plan(self):
+        # 构造与两份现场入口相同的目录结构。离线计划不要求 ROS 或现场配置。
+        put(self.home / '.config/sany/workspace.bash', 'exit 99\n')
+        runtime = self.share / 'scripts/recording'
+        shutil.copytree(SCRIPTS / 'recording', runtime, ignore=shutil.ignore_patterns('__pycache__', 'tests'))
+        paths = [self.root / folder / 'bin/record_sensors.sh' for folder in ('', 'lightning_lm')]
+        for path in paths:
+            put(path, (HERE / 'record_sensors.sh').read_text(), True)
+            self.assertIn('plan', self.invoke(path, '--help').stdout)
+            for action in ('record', 'check'):
+                self.assertIn('--vehicle', self.invoke(path, action, '--help').stdout)
+            for vehicle, profile in ((0, 'regression'), (1, 'mapping')):
+                result = self.invoke(path, 'plan', '--vehicle', str(vehicle), '--profile', profile)
+                plan = json.loads(result.stdout)
+                self.assertEqual((plan['vehicle'], plan['profile']), (vehicle, profile))
+
+        # 实机子命令使用探针代替 ROS 订阅和录制，检查环境加载次序、参数和版本。
+        put(runtime / 'cli.py', PROBE)
+        put(self.share / 'deploy/env.bash', (HERE / 'env.bash').read_text())
+        put(self.home / 'ros.bash', 'export AMENT_PREFIX_PATH=ros\n')
+        self.env['SANY_ROS_BASE'] = str(self.home / 'ros.bash')
+        put(self.wheel / 'common/message/install/local_setup.bash', 'export AMENT_PREFIX_PATH+=:msg\n')
+        put(self.root / 'local_setup.bash', 'export AMENT_PREFIX_PATH+=:loc\n')
+        put(self.share / 'release_meta.env', 'LIGHTNING_GIT_COMMIT=' + 'a' * 40 + '\n')
+        put(self.root / 'BUILD_INFO.json', json.dumps(dict(git_sha='a' * 40)))
+        for path in paths:
+            for action in ('record', 'check'):
+                result = json.loads(self.invoke(path, action, *ARGS).stdout)
+                self.assertEqual(result['args'], [action, *ARGS])
+                env = result['env']
+                self.assertEqual(env['AMENT_PREFIX_PATH'], 'ros:msg:loc')
+                self.assertEqual(env['LIGHTNING_LM_RELEASE_META'], str(self.share / 'release_meta.env'))
+                self.assertEqual(env['LIGHTNING_LM_BUILD_INFO'], str(self.root / 'BUILD_INFO.json'))
+                self.assertEqual(env['LIGHTNING_GIT_COMMIT'], 'a' * 40)
+                self.assertIsNone(env['LD_LIBRARY_PATH'])
+        put(self.root / 'BUILD_INFO.json', json.dumps(dict(git_sha='b' * 40)))
+        self.assertIn('提交号', self.invoke(paths[0], 'record', ok=False).stderr)
         self.assertFalse(list(self.root.rglob('__pycache__')))
 
     def test_require_map_only_in_lidar_mode(self):

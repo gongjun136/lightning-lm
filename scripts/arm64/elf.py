@@ -48,7 +48,8 @@ def allowed(path):
     if path.parts[0] in {"livox_sdk2", "livox_ros_driver2_core", "cgi430_driver"}:
         return False  # 独立交付的驱动从原始 install 分拆
     if path.parts[:2] == (PACKAGE, "bin"):
-        return path.name in {"run_loc.sh", "run_all.sh", "diagnose_loc.sh", "setup_orin_cpu.sh"}
+        return path.name in {"run_loc.sh", "run_all.sh", "diagnose_loc.sh", "setup_orin_cpu.sh",
+                             "record_sensors.sh"}
     if SO.search(path.name):
         return "lib" in path.parts or "lib64" in path.parts
     if path.name in REQUIRED_TOOLS and path.parent.name == PACKAGE:
@@ -63,6 +64,8 @@ def allowed(path):
                 and path.parts[3] in {"msg", "srv", "action"}):
             return path.suffix in {".msg", ".idl", ".srv", ".action"}
         if path.parts[:3] == (PACKAGE, "share", PACKAGE):
+            if path.parts[3:5] == ("scripts", "recording"):
+                return len(path.parts) == 6 and path.suffix in {".py", ".yaml"}
             if path.parts[3:] in {("deploy", "sany-loc-rotate.service"), ("deploy", "sany-loc-rotate.timer")}:
                 return True
             if path.name == "release_meta.env":

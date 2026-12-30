@@ -71,8 +71,22 @@ install(FILES
         scripts/overlap_diagnostics.py
         scripts/radar_input_diagnostics.py
         DESTINATION share/${PROJECT_NAME}/scripts)
+install(FILES
+        scripts/recording/cli.py
+        scripts/recording/topics.py
+        scripts/recording/preflight.py
+        scripts/recording/recorder.py
+        scripts/recording/quality.py
+        scripts/recording/mcap_reader.py
+        scripts/recording/wire.py
+        scripts/recording/manifest.py
+        scripts/recording/transfer.py
+        scripts/recording/profiles.yaml
+        scripts/recording/qos.yaml
+        DESTINATION share/${PROJECT_NAME}/scripts/recording)
 install(PROGRAMS
         scripts/deploy/run_loc.sh
+        scripts/deploy/record_sensors.sh
         scripts/deploy/run_all.sh
         scripts/deploy/diagnose_loc.sh
         scripts/deploy/setup_orin_cpu.sh

@@ -17,7 +17,7 @@ REPOS = (MAIN, 'common_msgs', 'cgi430_driver', 'livox_ros_driver2', 'Livox-SDK2'
 PACKAGES = ('release-arm64.tgz', 'wheel-loader.tgz')
 # 独立于批次记录。调整套件或 CTest 名单时须复核后随代码更新。
 SUITE_PIN = 'd628055037534fb31c0b8d6518a8a3deb5c61752b9e2344aba5483d207e351ee'
-CTEST_PIN = '89d6f595bd4c456820f0b8576f96131d923286b7962c435a7950bb557b36731e'
+CTEST_PIN = 'a5ca9a937e777003e7b6eac41d185c9cebe4d4d6d15e73b961d967af192f4774'
 
 
 def require(ok, message):

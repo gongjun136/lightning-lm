@@ -65,6 +65,7 @@ class ReleaseTests(unittest.TestCase):
         for path, kind, mode in (("install", tarfile.DIRTYPE, 0o755),
                                  (share + "scripts/run_sany_ins_only.sh", tarfile.REGTYPE, 0o755),
                                  ("install/lightning_lm/bin/run_loc.sh", tarfile.REGTYPE, 0o755),
+                                 ("install/lightning_lm/bin/record_sensors.sh", tarfile.REGTYPE, 0o755),
                                  ("install/lightning_lm/bin/setup_orin_cpu.sh", tarfile.REGTYPE, 0o755),
                                  ("tests/imu_qos_test", tarfile.REGTYPE, 0o755),
                                  ("manifest.json", tarfile.REGTYPE, 0o644)):
@@ -91,6 +92,8 @@ class ReleaseTests(unittest.TestCase):
                     share / "scripts/diagnose_contract.json",
                     share / "scripts/rotate_runs.py",
                     Path("lightning_lm/bin/run_loc.sh"),
+                    Path("lightning_lm/bin/record_sensors.sh"),
+                    *(share / "scripts/recording" / name for name in verify["RECORDING"]),
                     Path("lightning_lm/bin/setup_orin_cpu.sh"),
                     share / "scripts/configure_orin_localization_isolation.py",
                     share / "deploy/env.bash",
@@ -99,9 +102,26 @@ class ReleaseTests(unittest.TestCase):
                     share / "release_meta.env"):
             with self.subTest(rel=rel):
                 self.assertTrue(allowed(rel))
-        for bad in (share / "scripts/foo.pyc", share / "config/extra.pcd", Path("lightning_lm/include/a.h")):
+        for bad in (share / "scripts/foo.pyc", share / "config/extra.pcd", Path("lightning_lm/include/a.h"),
+                    share / "scripts/recording/tests/test_recording_suite.py",
+                    share / "scripts/recording/__pycache__/cli.pyc"):
             with self.subTest(bad=bad):
                 self.assertFalse(allowed(bad))
+
+    def test_recording_without_ros_or_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            entry = root / "install/lightning_lm/bin/record_sensors.sh"
+            entry.parent.mkdir(parents=True)
+            entry.write_bytes((HERE.parent / "deploy/record_sensors.sh").read_bytes())
+            entry.chmod(0o755)
+            runtime = root / verify["SHARE"] / "scripts/recording"
+            runtime.mkdir(parents=True)
+            for name in verify["RECORDING"]:
+                (runtime / name).write_bytes((HERE.parent / "recording" / name).read_bytes())
+            env = dict(PATH="/usr/bin:/bin", HOME=tmp, ROS_DOMAIN_ID="203", LC_ALL="C.UTF-8")
+            verify["check_recording"](entry, root, env)
+            self.assertFalse(list(runtime.rglob("__pycache__")))
 
     def test_stage_contract(self):
         entry = HERE / "arm-release.sh"

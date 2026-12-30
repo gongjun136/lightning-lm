@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 在无网络、无源码的临时容器中执行。启动入口只检查帮助输出。
+# 在无网络、无源码的临时容器中执行。检查启动帮助和离线录包计划。
 set -euo pipefail
 die() { printf '%s\n' "$*" >&2; exit 1; }
 [[ $# == 1 && $1 == release ]] || die '用法：bash /verify/runtime-test.sh release'
@@ -64,6 +64,12 @@ verify_tests() {
 }
 verify_tests
 export HOME="$root/home"
+record="$root/install/lightning_lm/bin/record_sensors.sh"
+[[ $(stat -c '%a' "$record") == 755 ]] || die '录包入口缺失或权限不是 0755'
+"$record" --help > "$root/record_help"
+[[ -s $root/record_help ]] || die '录包入口未输出帮助'
+"$record" plan --vehicle 0 --profile regression >/dev/null
+"$record" plan --vehicle 1 --profile mapping >/dev/null
 mkdir -p "$HOME/.config/sany"
 printf 'export SANY_WS="$HOME"\n' > "$HOME/.config/sany/workspace.bash"
 set +u

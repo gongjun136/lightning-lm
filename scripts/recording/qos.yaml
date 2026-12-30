@@ -1,0 +1,5 @@
+# 录制时将策略展开成按完整话题名索引的 ROS 2 QoS 文件。
+sensor: {history: keep_last, depth: 100, reliability: best_effort, durability: volatile}
+cloud: {history: keep_last, depth: 32, reliability: best_effort, durability: volatile}
+imu: {history: keep_last, depth: 512, reliability: best_effort, durability: volatile}
+/tf_static: {history: keep_last, depth: 100, reliability: reliable, durability: transient_local}

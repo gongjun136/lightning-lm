@@ -78,9 +78,13 @@ for entry in run_sany_lidar_loc.sh run_sany_ins_only.sh diagnose_localization.sh
     bash -n "$share/scripts/$entry"
     chmod 0755 "$share/scripts/$entry"
 done
-for entry in run_loc.sh run_all.sh diagnose_loc.sh setup_orin_cpu.sh; do
+for entry in run_loc.sh run_all.sh diagnose_loc.sh setup_orin_cpu.sh record_sensors.sh; do
     bash -n "install/lightning_lm/bin/$entry"
     chmod 0755 "install/lightning_lm/bin/$entry"
+done
+cmp install/lightning_lm/bin/record_sensors.sh "$workspace/src/lightning-lm/scripts/deploy/record_sensors.sh"
+for source in "$workspace/src/lightning-lm/scripts/recording/"*.{py,yaml}; do
+    cmp "$source" "$share/scripts/recording/${source##*/}"
 done
 chmod 0755 "$share/scripts/rotate_runs.py"
 file install/lightning_lm/lib/lightning_lm/{run_loc_online,check_localization_inputs,export_map_manifest} \
@@ -107,6 +111,14 @@ du -h release-arm64.tgz
 python3 -B "$workspace/src/lightning-lm/scripts/arm64/wheel_packages.py" \
     --workspace "$workspace" --install "$workspace/install" --loc "$pkg/install" \
     --output "$root/output/wheel_loader"
+# 分包后从输出目录运行两份入口，只测试不加载目标平台动态库的离线命令。
+loc_install=wheel_loader/runnable/localization/install
+for entry in "$loc_install"/{,lightning_lm/}bin/record_sensors.sh; do
+    [[ $(stat -c '%a' "$entry") == 755 ]]
+    "$entry" --help >/dev/null
+    "$entry" plan --vehicle 0 --profile regression >/dev/null
+    "$entry" plan --vehicle 1 --profile mapping >/dev/null
+done
 mkdir -p driver-tests
 for name in cgi430_driver livox_ros_driver2_core; do
     for binary in "$workspace/build/$name"/*_test; do

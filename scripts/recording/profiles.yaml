@@ -1,0 +1,69 @@
+vehicles:
+  0:
+    domain_id: 42
+    layout: MASTER AND SLAVE
+    receivers: [master/eth3, master/eth1, master/eth2, slave/eth3]
+    cgi430: slave/can1
+  1:
+    domain_id: 43
+    layout: MASTER
+    receivers: [master/eth1, master/eth3, master/eth2, master/eth11]
+    cgi430: null
+
+# 顺序与定位配置相同。显式三路采集时去掉最后的后雷达。
+lidars:
+  - {role: front, ip: 192.168.3.184, node_id: 7}
+  - {role: left, ip: 192.168.1.108, node_id: 8}
+  - {role: right, ip: 192.168.2.133, node_id: 9}
+  - {role: rear, ip: 192.168.4.143, node_id: 12}
+
+# 必录或可选均按明确的话题名订阅。在线输出缺失时保留故障现场。
+profiles:
+  mapping:    {can: optional, cgi430: excluded, debug: false}
+  regression: {can: required, cgi430: when_equipped, debug: false}
+  reference:  {can: required, cgi430: required, debug: false}
+  debug:      {can: optional, cgi430: optional, debug: true}
+
+can:
+  /SpeThrCAN4_topic: geosun_msgs/msg/SpeThrCAN4
+  /Boom_Bkt_angle: geosun_msgs/msg/Point3Value
+  /Angle_sensor_topic: geosun_msgs/msg/AngleSensor
+
+# CAN ID、命名空间下的相对话题、消息类型。
+cgi_frames:
+  800: [time, GpsTime]
+  801: [imu/angular_rate_raw, ImuAngularRate]
+  802: [imu/acceleration_raw, ImuAcceleration]
+  803: [ins/status, InsStatus]
+  805: [position/altitude, Altitude]
+  806: [position/sigma, PositionSigma]
+  807: [velocity, EarthVelocity]
+  808: [velocity/sigma, VelocitySigma]
+  809: [vehicle/acceleration, VehicleAcceleration]
+  810: [attitude, Attitude]
+  811: [attitude/sigma, AttitudeSigma]
+  812: [vehicle/angular_rate, VehicleAngularRate]
+  813: [position/longitude, Longitude]
+  814: [position/latitude, Latitude]
+cgi_outputs:
+  /cgi430/navigation_epoch: cgi430_interfaces/msg/NavigationEpoch
+  /cgi430/navsat_fix: sensor_msgs/msg/NavSatFix
+  /cgi430/twist: geometry_msgs/msg/TwistWithCovarianceStamped
+  /cgi430/imu/data_raw: sensor_msgs/msg/Imu
+  /cgi430/time_sync_status: std_msgs/msg/String
+  /cgi430/driver_status: cgi430_interfaces/msg/DriverStatus
+
+debug_outputs:
+  /localization/pose_vel: lightning/msg/VehiclePose
+  /slamPoseRaw_topic: geometry_msgs/msg/PoseStamped
+  /localization/loc_status: lightning/msg/LocalizationStatus
+  /localization/pipeline_diagnostics: lightning/msg/PipelineDiagnostics
+  /localization/debug_message: lightning/msg/DebugMessage
+  /safety/throstle: geosun_msgs/msg/Safety
+  /diagnostics/heartbeat/lightning_slam: diagnostic_monitor_interfaces/msg/NodeHeartbeat
+  /tf: tf2_msgs/msg/TFMessage
+  /tf_static: tf2_msgs/msg/TFMessage
+  /localization/path: nav_msgs/msg/Path
+  /rosout: rcl_interfaces/msg/Log
+  /diagnostics: diagnostic_msgs/msg/DiagnosticArray
+forbidden: [/clock, /GearSwitchVCU_topic, /ImuRealAngle_topic]

@@ -67,6 +67,15 @@ class SplitterTest(unittest.TestCase):
         write(self.raw / self.setup.relative_to(self.loc), wrapper)
         self.helper = write(self.loc / "lightning_lm/share/lightning_lm/scripts/configure_orin_localization_isolation.py",
                             "print('fixture')\n")
+        scripts = Path(__file__).resolve().parents[1]
+        entry = (scripts / "deploy/record_sensors.sh").read_bytes()
+        self.recorder = write(self.loc / "lightning_lm/bin/record_sensors.sh", entry)
+        write(self.raw / self.recorder.relative_to(self.loc), entry)
+        self.runtime = self.helper.parent / "recording"
+        for source in (scripts / "recording").iterdir():
+            if source.suffix in (".py", ".yaml"):
+                write(self.runtime / source.name, source.read_bytes())
+        write(self.helper.parent.parent / "release_meta.env", f"LIGHTNING_GIT_COMMIT={self.shas['lightning-lm']}\n")
         write(self.loc / "livox_sdk2/lib/liblivox_lidar_sdk_shared.so", elf())
         write(self.raw / "unrelated/lib/something.so", elf(62))
 
@@ -98,6 +107,15 @@ class SplitterTest(unittest.TestCase):
             self.assertEqual(path.stat().st_mode & 0o777, 0o755)
             self.assertEqual(subprocess.check_output([path, "--help"], cwd="/", text=True), "fixture\n")
         self.assertEqual((loc / self.helper.relative_to(self.loc)).read_bytes(), self.helper.read_bytes())
+        for path in (loc / "bin/record_sensors.sh", loc / self.recorder.relative_to(self.loc)):
+            self.assertEqual(path.read_bytes(), self.recorder.read_bytes())
+            self.assertEqual(path.stat().st_mode & 0o777, 0o755)
+            env = dict(HOME=str(self.root), PATH="/usr/bin:/bin", LC_ALL="C.UTF-8")
+            self.assertIn("plan", subprocess.check_output([path, "--help"], env=env, cwd="/", text=True))
+            for vehicle, profile in ((0, "regression"), (1, "mapping")):
+                plan = json.loads(subprocess.check_output([path, "plan", "--vehicle", str(vehicle),
+                                                           "--profile", profile], env=env, cwd="/"))
+                self.assertEqual((plan["vehicle"], plan["profile"]), (vehicle, profile))
         self.assertTrue((loc / "lib/libextra.so.1").is_file())
         self.assertTrue((loc / "lightning_lm/lib/libextra2.so").is_file())
         subprocess.run(["sha256sum", "--strict", "--quiet", "-c", "SHA256SUMS"], cwd=self.out, check=True)
@@ -117,6 +135,21 @@ class SplitterTest(unittest.TestCase):
     def test_reject_mismatched_cpu_setup(self):
         self.setup.write_text("#!/bin/bash\nexit 1\n")
         with self.assertRaisesRegex(ValueError, "CPU.*不一致"):
+            self.split()
+        self.assertFalse(self.out.exists())
+
+    def test_reject_incomplete_or_mismatched_recorder(self):
+        for path in (self.recorder, self.runtime / "cli.py", self.runtime / "quality.py",
+                     self.runtime / "profiles.yaml", self.runtime / "qos.yaml"):
+            with self.subTest(path=path):
+                saved = path.read_bytes()
+                path.unlink()
+                with self.assertRaisesRegex(ValueError, "录包"):
+                    self.split()
+                self.assertFalse(self.out.exists())
+                path.write_bytes(saved)
+        self.recorder.write_text("#!/bin/bash\nexit 1\n")
+        with self.assertRaisesRegex(ValueError, "录包.*不一致"):
             self.split()
         self.assertFalse(self.out.exists())
 
