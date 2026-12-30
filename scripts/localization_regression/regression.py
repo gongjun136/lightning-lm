@@ -217,6 +217,7 @@ def main():
     p.add_argument('--suite', type=Path, required=True)
     p.add_argument('--suite-sha256', required=True, help='已审核的清单摘要')
     p.add_argument('--report', type=Path, required=True)
+    p.add_argument('--batch-id', help='发版回归批次，供打包前核对校验与回放结果')
     p.add_argument('--baseline', type=Path, help='指定重跑的基线结果，默认采用冻结的结果')
     p.add_argument('--candidate', type=Path, help='回放时指定新目录，对比时指定已有结果目录')
     p.add_argument('--exe', type=Path, help='候选 run_loc_offline')
@@ -228,6 +229,8 @@ def main():
     if args.mode != 'verify' and not all((args.candidate, args.exe, args.library)):
         p.error('回放和对比需要指定候选目录、程序和库')
     result = dict(mode=args.mode, release_pass=False, cases={}, status='invalid')
+    if args.batch_id:
+        result['batch_id'] = args.batch_id
     try:
         rc = evaluate(args, result)
     except Exception as exc:

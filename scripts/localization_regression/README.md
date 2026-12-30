@@ -1,5 +1,27 @@
 # 地图定位发版回归
 
+## 本机发版检查
+
+在 Ubuntu 22.04 WSL 的干净定位仓库中执行。工作区的 `src/` 应含定位仓库及 `workspace.repos` 锁定的四个依赖。套件和审核摘要取自仓库外的 `registry/baselines.json`。总脚本加载 ROS 2 Humble，默认新建隔离构建目录。复用同一工作区的缓存时追加 `--build-dir /path/to/build`，会增量构建并核对安装产物、提交和诊断契约。
+
+```bash
+export PYTHONNOUSERSITE=1 ROS_LOCALHOST_ONLY=1
+tools=scripts/localization_regression
+python3 -s "$tools/release_regression.py" --workspace "$WS" --dataset-root "$DATA_ROOT" \
+  --suite "$SUITE" --suite-sha256 "$PIN" --out-root "$OUT"
+# RUN 为输出的批次目录。SHA 取拟打包的完整提交号。
+export RELEASE_MANIFEST="$RUN/release_manifest.json" ARM64_WORKSPACE="$WS"
+python3 -s "$tools/release_gate_check.py" --workspace "$WS" --expected-sha "$SHA" --manifest "$RELEASE_MANIFEST"
+```
+
+先核对五仓和接口，再跑全部 CTest 和混合建图单测。随后完整校验冻结数据，串行回放必测及诊断用例。`--no-include-diagnostic` 仅省略诊断回放。查看批次内的 `report.md`、`report.html` 和输出根目录的 `history.csv`。实录未通过时保留失败记录并禁止打包。
+
+`arm-release.sh` 的 stage、build、verify 均检查同一批次。build 完成时登记两个压缩包的 SHA-256，verify 先核对两包。可手工追加 `--verify-artifacts <产物目录>` 复查。重新登记不能覆盖不同的摘要。保留校验文件和相对目录下的测试证据。
+
+测试名单变动时，复核原生构建的 `ctest -N --show-only=json-v1` 结果，按名称排序、以换行拼接且不加末尾换行，更新 `release_gate_check.py` 的 `CTEST_PIN`。套件升级需审核后同时更新 `SUITE_PIN` 和本机登记。摘要用于查错，能同时改写校验文件和原始证据的人仍可伪造记录。
+
+## 单独回放与复评
+
 在仓库根目录执行。使用 Python 3.10+、NumPy 和 SciPy。回放另需加载 ROS 2 Humble 与当前工作空间的环境，安装 rosbag2_py 和 MCAP 插件。关闭在线发布和手工初始位姿。原包中的组合导航不参与定位，另存的参考序列只供回放后评分。
 
 ```bash

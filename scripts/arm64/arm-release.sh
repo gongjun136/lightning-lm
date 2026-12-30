@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 在 Ubuntu 22.04 的本机 Docker 上构建。由调用者核对远端提交，不连接车辆。
 set -euo pipefail
-export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 LC_ALL=C.UTF-8
+export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 LC_ALL=C.UTF-8 GIT_OPTIONAL_LOCKS=0
 here=$(cd "$(dirname "$(realpath "${BASH_SOURCE[0]}")")"; pwd -P)
 repo=$(cd "$here/../.."; pwd -P)
 cache=${ARM64_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/lightning-lm/arm64}
@@ -11,6 +11,11 @@ name=lightning-arm64-build
 arm_lib_dirs=/opt/third_party/tinyxml2-9.0.0/lib:/opt/third_party/openssl-3.0.2/lib
 recipes=(cross.sh package.sh elf.py loc-job.sh runtime-test.sh)
 inputs=(git geo.tgz src.tgz commit "${recipes[@]}" runtime-tests.txt)
+manifest=${RELEASE_MANIFEST:-}
+workspace=${ARM64_WORKSPACE:-$repo/../..}
+if [[ -z ${ARM64_WORKSPACE:-} && ! -d $workspace/src/common_msgs ]]; then
+    workspace=$repo/../lightning_lm_ws
+fi
 usage() {
     cat <<'EOF'
 在定位仓库根目录运行 bash scripts/arm64/arm-release.sh <命令>。
@@ -19,8 +24,9 @@ usage() {
   verify <build输出的产物目录> <重新核对的GitHub完整SHA>
 
 每步操作前核对目标分支最新提交。stage 使用当前提交的干净检出和
-workspace.repos 锁定的四个本地依赖。证据目录需提供 source-commit.txt
-和该提交通过原生测试的 ctest.log。运行包不包含站点入口或地图选择。
+workspace.repos 锁定的四个本地依赖。三个命令均可追加 --release-manifest <文件>
+或设置 RELEASE_MANIFEST。stage 可直接传入含 release_manifest.json 的回归批次目录，
+显式指定文件时可省略目录。build 登记两个交付包，verify 核对两个包的摘要。
 ARM64_WORKSPACE 指定含 src/ 依赖的工作区，默认从仓库所在工作区查找。
 ARM64_CACHE 默认为 ~/.cache/lightning-lm/arm64，可放在仓库外的 Linux 文件系统。
 ARM64_HOST_GIT 默认为本机 git，ARM64_GEO_ARCHIVE 默认为缓存目录中的 geo.tgz
@@ -31,10 +37,14 @@ EOF
 }
 die() { echo "$*" >&2; exit 1; }
 check_sha() { [[ $1 =~ ^[0-9a-f]{40}$ ]] || die '请传入完整的 GitHub 提交号'; }
-check_evidence() {
-    [[ $(<"$1/source-commit.txt") == "$2" ]] || die '本机测试证据与提交号不一致'
-    grep -Eq '^100% tests passed, 0 tests failed out of [1-9][0-9]*[[:space:]]*$' "$1/ctest.log" ||
-        die '需要该提交的原生 CTest 通过记录'
+check_release() {
+    local sha=$1
+    shift
+    [[ -f $manifest ]] || die '缺少发版校验文件，请指定 --release-manifest 或 RELEASE_MANIFEST'
+    manifest=$(realpath -e "$manifest")
+    workspace=$(realpath -e "$workspace")
+    python3 -B "$repo/scripts/localization_regression/release_gate_check.py" \
+        --workspace "$workspace" --manifest "$manifest" --expected-sha "$sha" "$@"
 }
 check_checkout() {
     [[ $(git -C "$repo" rev-parse HEAD) == "$1" ]] || die '当前检出与目标提交不一致'
@@ -53,19 +63,16 @@ local_docker() {
         die '未核验到指定的 geacx2_aarch64/ubuntu22.04:v1.3 交叉镜像'
 }
 stage() (
-    [[ $# == 2 ]] || die 'stage 需要完整 SHA 和本机测试证据目录'
-    local sha=$1 evidence batch workspace host_git geo
+    [[ $# == 2 || $# == 1 ]] || die 'stage 需要完整 SHA 和本机测试证据目录'
+    local sha=$1 batch host_git geo
     check_sha "$sha"
-    check_checkout "$sha"
-    evidence=$(realpath -e "$2")
-    check_evidence "$evidence" "$sha"
-    [[ $cache != "$repo" && $cache != "$repo/"* ]] || die '构建缓存须放在源码仓库外'
-    workspace=${ARM64_WORKSPACE:-$repo/../..}
-    if [[ -z ${ARM64_WORKSPACE:-} && ! -d $workspace/src/common_msgs ]]; then
-        workspace=$repo/../lightning_lm_ws
+    if [[ $# == 2 ]]; then
+        manifest=${manifest:-$2/release_manifest.json}
+        [[ ! -f $manifest || $manifest -ef $2/release_manifest.json ]] || die '证据目录与发版校验文件不一致'
     fi
-    workspace=$(realpath -e "$workspace")
-    python3 -B "$repo/scripts/check_workspace_repos.py" --workspace "$workspace"
+    check_release "$sha"
+    check_checkout "$sha"
+    [[ $cache != "$repo" && $cache != "$repo/"* ]] || die '构建缓存须放在源码仓库外'
     host_git=$(realpath -e "${ARM64_HOST_GIT:-$(command -v git)}")
     geo=${ARM64_GEO_ARCHIVE:-$cache/geo.tgz}
     [[ -f $geo ]] || die '请用 ARM64_GEO_ARCHIVE 指定 GeographicLib 1.52 ARM64 离线包'
@@ -73,7 +80,7 @@ stage() (
     mkdir -p "$cache"
     batch=$(mktemp -d "$cache/release-$sha.XXXXXXXX")
     mkdir "$batch"/{input,output}
-    cp "$evidence"/{source-commit.txt,ctest.log} "$batch/"
+    sha256sum "$manifest" | cut -d' ' -f1 > "$batch/regression.sha256"
     cd "$batch/input"
     cp -- "$host_git" git
     cp -- "$geo" geo.tgz
@@ -93,12 +100,14 @@ HASHES
 build() (
     [[ $# == 2 ]] || die 'build 需要批次目录与完整 SHA'
     local batch sha cid root state expected out
-    batch=$(realpath -e "$1")
     sha=$2
     check_sha "$sha"
+    check_release "$sha"
     check_checkout "$sha"
+    batch=$(realpath -e "$1")
     [[ $batch == "$cache/release-$sha."???????? ]] || die '批次目录与提交不一致'
-    check_evidence "$batch" "$sha"
+    [[ $(sha256sum "$manifest" | cut -d' ' -f1) == "$(<"$batch/regression.sha256")" ]] ||
+        die '发版校验文件与 stage 阶段不一致'
     cd "$batch/input"
     [[ $(<commit) == "$sha" ]] || die '批次提交不一致'
     cmp <(sha256sum "${inputs[@]}") inputs.sha256
@@ -139,11 +148,13 @@ build() (
     cmp <(tar xOzf release-arm64.tgz proof/inputs.sha256) "$batch/input/inputs.sha256"
     cp "$batch/input/runtime-test.sh" "$here/verify-arm64-temp.py" .
     sha256sum runtime-test.sh > runtime-test.sha256
+    check_release "$sha" --bind-artifacts "$out"
     printf 'Output %s\n' "$out"
 )
 verify() (
     [[ $# == 2 ]] || die 'verify 需要产物目录与完整 SHA'
     check_sha "$2"
+    check_release "$2" --verify-artifacts "$1"
     cd "$(realpath -e "$1")"
     sha256sum --strict -c release-arm64.sha256 wheel-loader.sha256
     sha256sum --strict -c runtime-test.sha256
@@ -177,6 +188,17 @@ verify() (
     grep -Fxq 'release OK' smoke.log
     [[ $(grep -c '^PASS tests/' smoke.log) == 14 ]] || die '验包未通过全部 14 项回归测试'
 )
+positional=()
+while (( $# )); do
+    case "$1" in
+        --release-manifest)
+            [[ $# -ge 2 && -n $2 ]] || die '--release-manifest 需要文件路径'
+            manifest=$2
+            shift 2 ;;
+        *) positional+=("$1"); shift ;;
+    esac
+done
+set -- "${positional[@]}"
 case "${1:-}" in
     stage|build|verify) action=$1; shift; "$action" "$@" ;;
     --help|-h) usage ;;

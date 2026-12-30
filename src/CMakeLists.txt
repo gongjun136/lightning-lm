@@ -148,7 +148,9 @@ if(BUILD_TESTING)
         COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/scripts/test_diagnose_localization.py)
     # Synthetic scorer tests only. Field MCAPs stay outside the source checkout.
     add_test(NAME localization_regression_gate_test
-        COMMAND ${Python3_EXECUTABLE} -s -m unittest discover -s ${PROJECT_SOURCE_DIR}/scripts/localization_regression)
+        COMMAND ${Python3_EXECUTABLE} -s ${PROJECT_SOURCE_DIR}/scripts/localization_regression/test_regression.py)
+    add_test(NAME release_gate_test
+        COMMAND ${Python3_EXECUTABLE} -s ${PROJECT_SOURCE_DIR}/scripts/localization_regression/test_release_gate.py)
     add_test(NAME diagnostic_summary_test
         COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/scripts/test_diagnostic_summary.py)
     add_test(NAME radar_input_diagnostics_test

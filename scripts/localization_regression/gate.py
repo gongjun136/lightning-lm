@@ -178,7 +178,7 @@ def assess(track, case, bag, limits):
         allowed = (t >= spec['exit_s']) & (t < (when_ok if stable else when))
         summary['reentry'] = dict(return_s=when, first_accept_s=t[returned[0]] if len(returned) else None,
                                   correct_s=when_ok, delay_s=delay, first_pass=first_pass,
-                                  success=success, opportunities=1, held=held,
+                                  success=success, opportunities=1, held=held, adverse_relocks=int(adverse.sum()),
                                   before_exit=stats(e[t < spec['exit_s']]),
                                   excursion=stats(e[(t >= spec['exit_s']) & (t < when)]),
                                   after_return=stats(e[t >= when]))
