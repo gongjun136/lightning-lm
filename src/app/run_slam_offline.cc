@@ -31,6 +31,7 @@
 DEFINE_string(input_bag, "", "input ROS2 bag");
 DEFINE_string(config, "./config/default.yaml", "config yaml");
 DEFINE_string(output_tum, "", "output LIO TUM trajectory; disabled when empty");
+DEFINE_string(output_mapping_cache, "", "独立精修缓存目录（必须不存在，留空关闭）");
 DEFINE_string(output_map_dir, "./data/new_map", "output tiled map directory");
 DEFINE_string(output_global_map, "", "output global map PCD; default is output_map_dir/global.pcd");
 DEFINE_string(output_frame_stats_csv, "", "output per-fused-frame multi-lidar statistics; disabled when empty");
@@ -168,7 +169,65 @@ bool SaveFrameTrajectoryTum(
         WriteTumPose(output, frame.timestamp, pose, last_timestamp);
     }
     LOG(INFO) << "wrote " << frames.size() << " frame poses to " << path;
-    return !frames.empty();
+    output.close();
+    return output.good() && !frames.empty();
+}
+
+// All poses here are raw IMU poses, before the optional ground-frame export.
+// A completion marker is written last: a partial cache is never a valid input.
+bool SaveMappingCache(const std::filesystem::path& dir, lightning::LaserMapping& lio,
+                      const std::vector<lightning::Keyframe::Ptr>& frames,
+                      const std::vector<TimedPose>& trajectory,
+                      const std::shared_ptr<lightning::backend::BackendPipeline>& backend) {
+    namespace fs = std::filesystem;
+    if (!fs::create_directories(dir) || !fs::create_directory(dir / "clouds")) return false;
+    fs::copy_file(FLAGS_config, dir / "mapping.yaml");
+    const lightning::SE3 imu_from_primary(
+        lightning::Quatd(lio.GetLidarToImuRotation()).normalized(), lio.GetLidarToImuTranslation());
+    auto write_pose = [](std::ostream& out, const lightning::SE3& pose) {
+        const auto q = pose.unit_quaternion();
+        out << std::setprecision(17) << pose.translation().transpose() << ' '
+            << q.x() << ' ' << q.y() << ' ' << q.z() << ' ' << q.w() << '\n';
+    };
+    std::ofstream extrinsic(dir / "imu_from_primary.txt");
+    write_pose(extrinsic, imu_from_primary);
+    extrinsic.close();
+    if (!extrinsic || !SaveFrameTrajectoryTum(trajectory, (dir / "frames_lio.tum").string(), nullptr)) return false;
+    std::ofstream front(dir / "keyframes_lio.tum"), opt(dir / "keyframes_opt.tum");
+    std::ofstream hashes(dir / "clouds.sha256");
+    std::map<unsigned long, std::size_t> rows;
+    double tf = 0, to = 0;
+    for (std::size_t i = 0; i < frames.size(); ++i) {
+        const auto& kf = frames[i];
+        if (!kf || !kf->GetCloud() || !rows.emplace(kf->GetID(), i).second) return false;
+        const double stamp = kf->GetState().timestamp_;
+        if (!(stamp > tf)) return false;
+        WriteTumPose(front, stamp, kf->GetLIOPose(), tf);
+        WriteTumPose(opt, stamp, kf->GetOptPose(), to);
+        const auto cloud = lio.PrepareMapExportCloud(kf->GetCloud());
+        const auto path = dir / "clouds" / (std::to_string(i) + ".pcd");
+        if (!cloud || cloud->empty() || pcl::io::savePCDFileBinary(path.string(), *cloud) != 0) return false;
+        hashes << lightning::map_manifest::FileSha256(path.string()) << "  clouds/" << i << ".pcd\n";
+    }
+    hashes.close();
+    front.close();
+    opt.close();
+    std::ofstream loops(dir / "loops.txt");
+    loops << "# history_row current_row accepted warranted tx ty tz qx qy qz qw (IMU)\n";
+    if (backend) {
+        for (const auto& d : backend->GetLoopResults()) {
+            if (!d.candidate_found || !rows.count(d.history_keyframe_id) || !rows.count(d.current_keyframe_id)) continue;
+            loops << rows.at(d.history_keyframe_id) << ' ' << rows.at(d.current_keyframe_id) << ' '
+                  << d.accepted << ' ' << d.optimization_warranted << ' ';
+            write_pose(loops, imu_from_primary * d.T_history_lidar_current_lidar * imu_from_primary.inverse());
+        }
+    }
+    loops.close();
+    if (!front || !opt || !loops || !hashes) return false;
+    std::ofstream complete(dir / "complete.txt");
+    complete << "v1 " << frames.size() << '\n';
+    complete.close();
+    return complete.good();
 }
 
 bool SaveCorrectedFrameTrajectoryTum(const std::vector<TimedPose>& frames,
@@ -470,6 +529,23 @@ int main(int argc, char** argv) {
     }
 
     const std::filesystem::path map_dir(FLAGS_output_map_dir);
+    if (!FLAGS_output_mapping_cache.empty()) {
+        try {
+            const auto cache = std::filesystem::weakly_canonical(FLAGS_output_mapping_cache);
+            const auto dest = std::filesystem::weakly_canonical(map_dir);
+            const auto relative = cache.lexically_relative(dest);
+            const auto inverse = dest.lexically_relative(cache);
+            if (relative.empty() || *relative.begin() != ".." || inverse.empty() || *inverse.begin() != ".." ||
+                !SaveMappingCache(cache, lio, keyframes, frame_poses, new_backend)) {
+                LOG(ERROR) << "精修缓存写入失败，请指定独立于地图且尚不存在的新目录";
+                return 4;
+            }
+            LOG(INFO) << "精修缓存已保存，关键帧数 " << keyframes.size();
+        } catch (const std::exception& e) {
+            LOG(ERROR) << "无法导出精修缓存 " << e.what();
+            return 4;
+        }
+    }
     const std::string global_map_path =
         FLAGS_output_global_map.empty() ? (map_dir / "global.pcd").string() : FLAGS_output_global_map;
     map_frame::Metadata map_metadata;

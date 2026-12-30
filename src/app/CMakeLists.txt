@@ -25,6 +25,9 @@ target_link_libraries(run_slam_offline
         ${third_party_libs}
 )
 
+add_executable(run_rebuild_mapping_cache run_rebuild_mapping_cache.cc)
+target_link_libraries(run_rebuild_mapping_cache ${PROJECT_NAME}.libs ${third_party_libs})
+
 add_executable(run_slam_online
         run_slam_online.cc
 )
@@ -119,6 +122,6 @@ target_link_libraries(ins_project_llh ${PROJECT_NAME}.libs ${third_party_libs})
 add_executable(georeference_map georeference_map.cc)
 target_link_libraries(georeference_map ${PROJECT_NAME}.libs ${third_party_libs})
 
-install(TARGETS run_frontend_offline run_frontend_online run_slam_offline run_slam_online run_loc_offline run_loc_online ins_project_llh georeference_map
+install(TARGETS run_frontend_offline run_frontend_online run_slam_offline run_rebuild_mapping_cache run_slam_online run_loc_offline run_loc_online ins_project_llh georeference_map
         convert_voxel_slam_map build_solid_database align_maps_offline export_map_manifest pos_res_recorder
         DESTINATION lib/${PROJECT_NAME})
