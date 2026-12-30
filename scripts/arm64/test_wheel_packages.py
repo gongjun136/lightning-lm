@@ -140,6 +140,7 @@ class SplitterTest(unittest.TestCase):
 
     def test_reject_incomplete_or_mismatched_recorder(self):
         for path in (self.recorder, self.runtime / "cli.py", self.runtime / "quality.py",
+                     self.runtime / "clock_sampling.py", self.runtime / "clock_rules.py", self.runtime / "cgi_rules.py",
                      self.runtime / "profiles.yaml", self.runtime / "qos.yaml"):
             with self.subTest(path=path):
                 saved = path.read_bytes()

@@ -1,6 +1,6 @@
 """在主 Orin 上只读核对车辆、存储、时间和实际到达的消息。"""
-from contextlib import contextmanager
-import csv
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, ExitStack
 from hashlib import sha256
 import json
 import math
@@ -8,19 +8,29 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+import sys
+import threading
 import time
 from xml.etree import ElementTree as ET
 
 import yaml
 
-from topics import FRAME_IDS
+from clock_sampling import clock_sample, StepMonitor, SlaveSampler
+from clock_rules import ClockAudit
+from cgi_rules import CGIAnalyzer, valid_status
+from topics import FRAME_IDS, SYNC
 from wire import cgi_frame, decode_wheel, header_stamp, implement_stamp
 
 
 GIB = 1024 ** 3
 BOOM, STEER = "/Boom_Bkt_angle", "/Angle_sensor_topic"
-EPOCH, SYNC = "/cgi430/navigation_epoch", "/cgi430/time_sync_status"
+EPOCH = "/cgi430/navigation_epoch"
 AGE_LIMIT = 2.5  # 包括 1 Hz 的状态话题。录后另按各传感器周期检查短暂停顿。
+
+
+def finite_float(raw):
+    value = float(raw)
+    return value if math.isfinite(value) else None
 
 
 def check_vehicle(plan, env, hostname):
@@ -114,32 +124,108 @@ def storage_check(root, expected_mount, duration_seconds):
                 free_inodes=fs.f_favail, duration_seconds=duration_seconds)
 
 
-def clock_sample(previous=None):
-    """沿用雷达 PTP 启动脚本对 chronyc -c tracking 的时效和偏差要求。"""
-    result = dict(wall_ns=time.time_ns(), monotonic_ns=time.monotonic_ns(), synced=False)
-    if previous:
-        result["jump_ns"] = ((result["wall_ns"] - previous["wall_ns"])
-                             - (result["monotonic_ns"] - previous["monotonic_ns"]))
-    try:
-        line = subprocess.check_output(["chronyc", "-c", "tracking"], timeout=.8, text=True,
-                                       stderr=subprocess.PIPE, env={**os.environ, "LC_ALL": "C"})
-        row = next(csv.reader([line.strip()]))
-        ref, correction, offset, skew, delay, dispersion = (
-            float(row[i]) for i in (3, 4, 5, 9, 10, 11))
-        age = time.time() - ref
-        if not all(map(math.isfinite, (age, correction, offset, skew, delay, dispersion))):
-            raise ValueError("chrony 返回无效数值")
-        result.update(reference_age_s=age, correction_s=correction, offset_s=offset,
-                      stratum=int(row[2]), leap_status=row[13])
-        result["synced"] = (len(row) == 14 and row[0] not in ("00000000", "7F7F0101")
-                            and 1 <= int(row[2]) < 16 and row[13] == "Normal"
-                            and 0 <= age <= 180 and abs(correction) <= .01 and abs(offset) <= .01
-                            and 0 <= skew <= 100 and delay >= 0 and dispersion >= 0
-                            and abs(correction) + delay / 2 + dispersion <= .1
-                            and abs(result.get("jump_ns", 0)) <= 10_000_000)
-    except (IndexError, StopIteration, csv.Error, OSError, ValueError, subprocess.SubprocessError) as exc:
-        result["error"] = f"读取 chrony 失败 {exc}"
-    return result
+class ClockStream:
+    """预检与录制共用同一条采样线程。切换文件只在采样线程中执行。"""
+
+    def __init__(self, policy, provider=None):
+        self.policy = policy
+        self.provider = provider
+        self.begin = threading.Event()
+        self.stop = threading.Event()
+        self.wakeup = threading.Event()
+        self.ready = False
+        self.latest = {}
+        self.alerts = set()
+        self.warnings = set()
+
+    def start_recording(self, path, boundaries):
+        self.ready = False
+        self.path, self.boundaries = path, boundaries
+        self.begin.set()
+        self.wakeup.set()
+
+    def finish(self):
+        self.stop.set()
+        self.wakeup.set()
+        self.future.result()
+
+    def run(self):
+        # 不让从机连接和远程命令占用本机采样线程。1 号不创建从机采集器。
+        with ExitStack() as stack:
+            timer = stack.enter_context(StepMonitor())
+            slave = None
+            if self.policy["slave"]:
+                slave = stack.enter_context(SlaveSampler(self.policy["slave"], provider=self.provider))
+            stream = previous = None
+            pending_steps = []
+            audit = ClockAudit(self.policy, {})
+            tick = time.monotonic()
+            while True:
+                self.wakeup.wait(max(0., tick - time.monotonic()))
+                self.wakeup.clear()
+                ending = self.stop.is_set()
+                first = self.begin.is_set() and stream is None
+                if first:
+                    stream = stack.enter_context(self.path.open("x", encoding="utf-8"))
+                    audit = ClockAudit(self.policy, self.boundaries)
+                    tick = time.monotonic()
+                if ending and stream is None:
+                    break
+                row = clock_sample(previous, policy=self.policy["master"], monitor=timer)
+                previous = row
+                if not stream and self.begin.is_set():
+                    # 若查询期间刚好开录，保留开始边界之后的事件和从机队列。
+                    pending_steps = [t for t in row["step_events"] if t >= self.boundaries["recording_started"]]
+                    continue
+                if first:
+                    row["jump_ns"] = None
+                    row["step_events"] = [t for t in pending_steps + row["step_events"]
+                                          if t >= self.boundaries["recording_started"]]
+                    if row["step_events"]:
+                        row["synced"] = False
+                if slave:
+                    samples = slave.drain()
+                    if stream:
+                        samples = [s for s in samples if s["master_rx_ns"] >= self.boundaries["recording_started"]]
+                    if samples:
+                        row["slave"] = samples[0]
+                        if len(samples) > 1:
+                            row["slave_extra"] = samples[1:]
+                    else:
+                        row["slave"] = {"error": slave.error} if slave.error else {"pending": True}
+                if ending:
+                    self.boundaries["final_sample"] = row["monotonic_ns"]
+                if stream:
+                    stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
+                    stream.flush()
+                audit.add(row)
+                self.latest = row
+                self.ready = audit.healthy and (stream is not None or not self.begin.is_set())
+                if stream:
+                    for code in sorted(audit.warnings - self.warnings):
+                        print(f"录中时钟告警 {code}，请核查 clock.jsonl。", file=sys.stderr, flush=True)
+                    self.warnings.update(audit.warnings)
+                    for code in sorted(audit.alerts - self.alerts):
+                        print(f"录中时钟异常 {code}，请核查 clock.jsonl。", file=sys.stderr, flush=True)
+                    self.alerts.update(audit.alerts)
+                if ending:
+                    break
+                # 保留采样余量，避免每秒分桶时抖动到相邻桶。
+                tick = max(tick + .9, time.monotonic())
+
+    @contextmanager
+    def sampling(self):
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            self.future = pool.submit(self.run)
+            try:
+                yield self
+            finally:
+                self.finish()
+
+    def healthy(self):
+        if self.future.done():
+            self.future.result()
+        return self.ready and time.monotonic_ns() - self.latest["monotonic_ns"] <= 2_500_000_000
 
 
 def fixed_epoch(msg):
@@ -170,6 +256,28 @@ class Monitor:
                        for key in self.plan["types"]}
         self.fixed = 0
         self.last_pair = None
+        self.statuses = []
+        offset = old.get(SYNC, {}).get("gps_utc_offset_s")
+        self.cgi = CGIAnalyzer(SYNC in self.plan["required"], offset, live=True)
+        self.alerts = set()
+        self.warnings = set()
+
+    def evidence(self, final=False):
+        statuses, self.statuses = self.statuses, []
+        buckets = self.cgi.summary(final=final)
+        warnings = {e["code"] for check in self.cgi.checks.values() for e in check["warnings"]}
+        for code in sorted(warnings - self.warnings):
+            print(f"录中 CGI 时间告警 {code}，请核查同步状态和 800 帧。", file=sys.stderr, flush=True)
+        self.warnings.update(warnings)
+        for code in sorted(self.cgi.alerts - self.alerts):
+            print(f"录中 CGI 时间异常 {code}，请核查原始 800 帧和同步状态。", file=sys.stderr, flush=True)
+        self.alerts.update(self.cgi.alerts)
+        # 低频摘要不能重新配对原始 800。保留录中实际配对发现的异常供快检使用。
+        cross = self.cgi.cross["events"][:]
+        self.cgi.cross["events"].clear()
+        return dict(monotonic_ns=time.monotonic_ns(), cgi_statuses=statuses,
+                    cgi_800=buckets, cgi_cross_events=cross, time_alerts=sorted(self.alerts),
+                    time_warnings=sorted(self.warnings))
 
     def receive(self, topic, stamp_ns, now, wall_ns, *, epoch_fixed=False, error=None):
         info = self.topics[topic]
@@ -240,18 +348,33 @@ class Monitor:
         elif topic in (BOOM, STEER):
             return implement_stamp(data, topic == STEER), False
         elif topic == SYNC:
-            status = json.loads(deserialize_message(data, msg_type).data)
-            seq = status["gps_epoch_seq"]
-            last = info.get("gps_epoch_seq", -1)
-            info.update(timestamp_mode=status["timestamp_mode"], gps_epoch_seq=seq)
-            if (status["timestamp_mode"] != "gps_utc" or status["gps_time_valid"] is not True
-                    or status["gps_time_fresh"] is not True or seq <= last):
-                raise ValueError("CGI 时间模式、GPS 时效或历元序号异常")
+            # 逐条保留，解析失败也写入接收时刻，不被同秒后续正常状态覆盖。
+            arrival = round(now * 1e9)
+            entry = dict(arrival_ns=arrival)
+            self.statuses.append(entry)
+            try:
+                status = json.loads(deserialize_message(data, msg_type).data, parse_constant=lambda _: None,
+                                    parse_float=finite_float)
+                if not isinstance(status, dict):
+                    raise ValueError("CGI 时间状态不是对象")
+                entry["status"] = status
+                self.cgi.status(status, arrival)
+                last = info.get("gps_epoch_seq", -1)
+                info.update(timestamp_mode=status.get("timestamp_mode"), gps_epoch_seq=status.get("gps_epoch_seq"),
+                            gps_utc_offset_s=status.get("gps_utc_offset_s"))
+                if not valid_status(status, last):
+                    raise ValueError("CGI 时间模式、GPS 时效、回退策略或历元序号异常")
+            except (ValueError, KeyError, TypeError, RuntimeError) as exc:
+                entry["error"] = str(exc)
+                raise
         elif topic == EPOCH:
             return header_stamp(data), fixed_epoch(deserialize_message(data, msg_type))
         elif topic.startswith("/cgi430/"):
             if topic in FRAME_IDS:
-                return cgi_frame(data, FRAME_IDS[topic])[0], False
+                stamp, gps = cgi_frame(data, FRAME_IDS[topic])
+                if gps is not None:
+                    self.cgi.frame(stamp, gps)
+                return stamp, False
             return header_stamp(data), False
         return None, False
 
@@ -299,7 +422,7 @@ class Monitor:
                 reason = "发现但未收到" if state["discovered"] else "未发现"
             elif not reason and now - state["last_arrival"] > AGE_LIMIT:
                 reason = "中途掉线"
-            elif not reason and state["consecutive"] < 2 and topic in self.plan["required"]:
+            elif not reason and state["consecutive"] < (3 if topic == SYNC else 2) and topic in self.plan["required"]:
                 reason = "等待连续实收和时间推进"
             if reason:
                 (missing if topic in self.plan["required"] else optional)[topic] = reason
@@ -316,9 +439,6 @@ def checked_monitor(args, plan):
     vehicle_sha = check_vehicle(plan, os.environ, socket.gethostname())
     dds = check_fastdds(os.environ, [lidar["imu"] for lidar in plan["lidars"]])
     storage = storage_check(args.output_root, args.expected_mount, args.duration_seconds)
-    clock = clock_sample()
-    if not clock["synced"]:
-        raise ValueError(f"主机 chrony 未同步或误差过大 {clock}")
     try:
         import rclpy
         from rclpy.signals import SignalHandlerOptions
@@ -333,26 +453,29 @@ def checked_monitor(args, plan):
         node = rclpy.create_node(f"sany_capture_monitor_{os.getpid()}")
         monitor = Monitor(plan)
         monitor.subscribe(node)
-        deadline = time.monotonic() + args.wait_seconds
-        next_check = 0
-        while True:
-            rclpy.spin_once(node, timeout_sec=.05)
-            now = time.monotonic()
-            if now < next_check and now < deadline:
-                continue
-            monitor.publishers(node)
-            report = monitor.report(now)
-            if not report["missing_required"]:
-                break
-            if now >= deadline:
-                raise RuntimeError("等待输入超时 " + json.dumps(report["missing_required"], ensure_ascii=False))
-            next_check = now + .5
-        clock = clock_sample(clock)
-        if not clock["synced"]:
-            raise RuntimeError(f"等待期间主机时钟跳变或失去同步 {clock}")
-        report.update(vehicle=plan["vehicle"], domain_id=plan["domain_id"], layout=plan["layout"],
-                      vehicle_config_sha256=vehicle_sha, fastdds=dds, storage=storage, clock=clock)
-        yield report, monitor, node
+        with ClockStream(plan["clock_policy"]).sampling() as clocks:
+            monitor.clocks = clocks
+            deadline = time.monotonic() + args.wait_seconds
+            next_check = 0
+            while True:
+                rclpy.spin_once(node, timeout_sec=.05)
+                now = time.monotonic()
+                if now < next_check and now < deadline:
+                    continue
+                monitor.publishers(node)
+                report = monitor.report(now)
+                if clocks.healthy() and not report["missing_required"]:
+                    break
+                if now >= deadline:
+                    if not clocks.healthy():
+                        report["missing_required"]["clock"] = (
+                            "INCOMPLETE / CLOCK_EVIDENCE_GAP，未连续取得 3 次有效授时采样 " +
+                            json.dumps(clocks.latest, ensure_ascii=False))
+                    raise RuntimeError("等待输入超时 " + json.dumps(report["missing_required"], ensure_ascii=False))
+                next_check = now + .5
+            report.update(vehicle=plan["vehicle"], domain_id=plan["domain_id"], layout=plan["layout"],
+                          vehicle_config_sha256=vehicle_sha, fastdds=dds, storage=storage, clock=clocks.latest)
+            yield report, monitor, node
     finally:
         if node is not None:
             node.destroy_node()

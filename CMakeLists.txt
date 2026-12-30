@@ -73,6 +73,9 @@ install(FILES
         DESTINATION share/${PROJECT_NAME}/scripts)
 install(FILES
         scripts/recording/cli.py
+        scripts/recording/clock_sampling.py
+        scripts/recording/clock_rules.py
+        scripts/recording/cgi_rules.py
         scripts/recording/topics.py
         scripts/recording/preflight.py
         scripts/recording/recorder.py

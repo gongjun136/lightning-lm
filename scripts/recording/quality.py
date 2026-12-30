@@ -10,7 +10,9 @@ import tempfile
 
 import manifest
 import mcap_reader
-from topics import FRAME_IDS, make_plan
+from cgi_rules import CGIAnalyzer
+from clock_rules import check_clock
+from topics import CONFIG, FRAME_IDS, SYNC, clock_policy, make_plan
 import wire
 from wire import MS, NS, TimeError
 
@@ -31,6 +33,17 @@ def check_plan(capture):
     saved = capture["plan"]
     plan = make_plan(capture["vehicle"], capture["profile"], saved["lidar_count"],
                      saved["allow_missing_can"], saved["require_fixed"])
+    if "clock_policy" in saved or capture.get("schema_version", 1) >= 2:
+        if saved.get("clock_policy") != plan["clock_policy"]:
+            raise ValueError("时钟策略版本、服务或上游与车型不符")
+    elif SYNC in plan["required"]:
+        # 旧计划的 809/812 曾经必录。只接受这两路同时在必录列表中的已知差异。
+        old = {t for t, k in FRAME_IDS.items() if k in (809, 812)}
+        if old <= set(saved["required"]):
+            if (set(saved["required"]) != set(plan["required"]) | old
+                    or len(saved["required"]) != len(plan["required"]) + len(old)):
+                raise ValueError("旧版 CGI 必录清单不符")
+            plan.update(required=saved["required"], optional=[])
     for key in ("vehicle", "domain_id", "layout", "profile", "required", "optional", "types"):
         if plan[key] != saved[key]:
             raise ValueError(f"采集记录与模板的 {key} 不一致")
@@ -93,10 +106,39 @@ def nearest(values, stamp):
     return min(values[max(0, i - 1):i + 1], key=lambda t: abs(stamp - t))
 
 
-class Scanner:
+class ScanChannels:
+    def scan(self, path, expected, channels):
+        self.shard = path.name
+        counts = Counter()
+        first, last = 1 << 64, 0
+        for name, typename, rx, data in mcap_reader.messages(path):
+            if name not in expected or typename != self.types[name]:
+                raise ValueError(f"格式不匹配，MCAP 通道或消息类型与 metadata.yaml 不符 {name}")
+            if name in channels and channels[name] != typename:
+                raise ValueError(f"格式不匹配，分片间消息定义有变化 {name}")
+            channels[name] = typename
+            first, last = min(first, rx), max(last, rx)
+            counts[name] += 1
+            self.observe(name, rx, data)
+        return counts, first, last
+
+    def status(self, data, received):
+        try:
+            status = json.loads(wire.CDR(data).string(1 << 20))
+        except ValueError:
+            self.cgi.status({}, received, self.shard)
+            raise
+        if not isinstance(status, dict):
+            self.cgi.status({}, received, self.shard)
+            raise ValueError("CGI 同步状态不是 JSON 对象")
+        self.cgi.status(status, received, self.shard)
+
+
+class Scanner(ScanChannels):
     """只留对齐所需的整数时间序列。消息载荷逐条解码后释放，异常段直接写 CSV。"""
-    def __init__(self, plan, report, writer):
+    def __init__(self, plan, report, writer, cgi):
         self.plan, self.report, self.writer = plan, report, writer
+        self.types, self.cgi = plan["types"], cgi
         self.primary = plan["lidars"][0]
         self.stats = report["timing"] = {}
         self.stamps = defaultdict(lambda: array("q"))
@@ -106,12 +148,14 @@ class Scanner:
         self.invalid = Counter()
 
     def problem(self, name, reason, start, end):
-        self.writer.writerow([name, reason, start, end, (end - start) / NS])
+        self.writer.writerow([name, reason, start, end, (end - start) / NS,
+                              "FAIL" if name in self.plan["required"] else "WARN",
+                              "", "MCAP", "", self.shard, ""])
         target = "errors" if name in self.plan["required"] else "optional_issues"
         self.report[target].setdefault(name, reason)
         self.invalid[name] += 1
 
-    def decode(self, name, data):
+    def decode(self, name, data, received):
         if name.startswith("/livox/lidar_"):
             stamp, end = wire.cloud_times(data)
             self.stats[name]["last_point_ns"] = end
@@ -138,11 +182,10 @@ class Scanner:
                 self.stamps[key].append(stamp)
             if gps is not None:
                 self.gps.append(gps)
+                self.cgi.frame(stamp, gps, self.shard)
             return stamp
-        if name == "/cgi430/time_sync_status":
-            status = json.loads(wire.CDR(data).string(1 << 20))
-            if not isinstance(status, dict) or status.get("timestamp_mode") != "gps_utc":
-                raise TimeError("CGI 时间模式不是 gps_utc")
+        if name == SYNC:
+            self.status(data, received)
         elif name.startswith("/cgi430/"):
             return wire.header_stamp(data)
         elif name.endswith("/diagnostic_state"):
@@ -155,8 +198,10 @@ class Scanner:
         stats = self.stats.setdefault(name, {"first_rx_ns": received, "max_rx_gap_ns": 0,
                                             "max_source_gap_ns": 0})
         try:
-            stamp = self.decode(name, data)
+            stamp = self.decode(name, data, received)
         except ValueError as exc:
+            if name == "/cgi430/time":
+                evidence_gap(self.cgi.raw, "CGI_EVIDENCE_GAP", f"{self.shard} 的 800 无法解码，{exc}")
             reason = "时间不可信" if isinstance(exc, TimeError) else "格式不匹配"
             self.problem(name, f"{reason}，{exc}", received, received)
             stamp = None
@@ -184,20 +229,6 @@ class Scanner:
                     stats[counter] = stats.get(counter, 0) + 1
                 reason = "接收间隔异常" if key == "rx" else "源时间间隔异常"
                 self.problem(name, f"{reason} {gap / MS:.3f} ms", previous, value)
-
-    def scan(self, path, expected, channels):
-        counts = Counter()
-        first, last = 1 << 64, 0
-        for name, typename, rx, data in mcap_reader.messages(path):
-            if name not in expected or typename != self.plan["types"][name]:
-                raise ValueError(f"格式不匹配，MCAP 通道或消息类型与 metadata.yaml 不符 {name}")
-            if name in channels and channels[name] != typename:
-                raise ValueError(f"格式不匹配，分片间消息定义有变化 {name}")
-            channels[name] = typename
-            first, last = min(first, rx), max(last, rx)
-            counts[name] += 1
-            self.observe(name, rx, data)
-        return counts, first, last
 
     def compare_lidars(self):
         ref = self.stamps[self.primary["cloud"]]
@@ -283,38 +314,36 @@ class Scanner:
         self.report["anomaly_counts"] = dict(self.invalid)
 
 
-def check_clock(session, report):
-    # 记录时刻受系统校时影响。分别保留主机跳时、接收间隔和传感器时间证据。
-    count = bad = maximum = 0
-    with manifest.regular(session, "clock.jsonl").open(encoding="utf-8") as stream:
-        for line in stream:
-            status = json.loads(line)
-            count += 1
-            jump = abs(status.get("jump_ns", 0))
-            maximum = max(maximum, jump)
-            if status.get("synced") is not True or jump > 10 * MS:
-                bad += 1
-    report["clock"] = dict(samples=count, unhealthy_samples=bad, max_jump_ns=maximum)
-    if bad or not count:
-        report["errors"]["clock"] = "时间不可信，缺少时钟证据、主机未同步或系统时间跳变"
+class LegacyScanner(ScanChannels):
+    """裸包仅检查实际通道与时间，不用新车型模板推断旧包必录项。"""
+
+    def __init__(self, types, cgi, report):
+        self.types, self.cgi, self.report = types, cgi, report
+
+    def observe(self, name, received, data):
+        if self.cgi is None:
+            return
+        try:
+            if name == SYNC:
+                if self.types[name] != "std_msgs/msg/String":
+                    raise ValueError("同步状态类型不匹配")
+                self.status(data, received)
+            elif name == "/cgi430/time":
+                if self.types[name] != "cgi430_interfaces/msg/GpsTime":
+                    raise ValueError("800 消息类型不匹配")
+                self.cgi.frame(*wire.cgi_frame(data, 800), self.shard)
+        except ValueError as exc:
+            evidence_gap(self.cgi.raw if name == "/cgi430/time" else self.cgi.state,
+                         "CGI_EVIDENCE_GAP", f"{self.shard}，{exc}")
+            self.report["errors"].setdefault(name, f"{self.shard}，{exc}")
 
 
-def inspect_files(session, writer, integrity, report):
-    capture = manifest.read_object(session, "capture.metadata.json")
-    plan = check_plan(capture)
-    if (capture.get("forced_shutdown") is not False or capture.get("ready") is not True
-            or capture.get("passed") is False or capture.get("returncode") not in (0, 130, -2)):
-        report["errors"]["recorder"] = f"未正常录制或退出，{capture.get('error') or '请核对录制器日志'}"
-    info, paths = manifest.bag_files(session)
-    expected = metadata(info, plan, capture, report)
-    if writer:
-        check_clock(session, report)
+def scan_parts(info, paths, expected, reader, integrity, report, topics):
     rows = info.get("files", [])
     if rows and [row["path"] for row in rows] != info["relative_file_paths"]:
         raise ValueError("files 与 relative_file_paths 中的分片或顺序不符")
     actual = Counter()
     summary = []
-    reader = Scanner(plan, report, writer) if writer else None
     for i, (path, name) in enumerate(zip(paths, info["relative_file_paths"])):
         item = rows[i] if rows else None
         entry = dict(path=name, **mcap_reader.quick_file(path))
@@ -341,39 +370,179 @@ def inspect_files(session, writer, integrity, report):
         raise ValueError("缺少分片时间与计数，须运行 qa --full")
     if reader:
         integrity["counts"] = dict(actual)
-        reader.finish()
         for name, count in expected.items():
             if actual[name] != count:
-                reason = missing_reason(capture.get("topics", {}).get(name, {})) if not actual[name] else "计数不符"
+                reason = missing_reason(topics.get(name, {})) if not actual[name] else "计数不符"
                 report["errors"][name] = f"{reason}，metadata={count}，实收={actual[name]}"
                 integrity["errors"].append(f"{name} 消息数不一致")
 
 
-def inspect_session(session, full=False):
-    session = Path(session).resolve(strict=True)
-    # 防止误把原始 bag 或归档目录当成会话目录，在其内生成报告。
-    manifest.regular(session, "capture.metadata.json")
-    if (session / "bag").is_symlink() or not (session / "bag").is_dir():
-        raise ValueError("请选择包含实体 bag 子目录的采集会话")
-    if (session / "metadata.yaml").exists():
-        raise ValueError("禁止在原始录包目录中生成质检文件")
-    report = dict(mode="full" if full else "quick", errors={}, optional_issues={})
-    integrity = dict(full_scan=full, sha256_verified=False, files=[], channels={}, errors=[])
-    # 先写临时文件，最后替换结果。不会修改 bag 或将内容写入同名软链的目标。
-    with tempfile.TemporaryDirectory(dir=session, prefix=".qa_") as temp:
+def evidence_gap(check, code, reason):
+    check["events"].append(dict(status="INCOMPLETE", code=code, reason=reason,
+                                start_ns=None, end_ns=None, time_base=None))
+    if check["status"] != "FAIL":
+        check.update(status="INCOMPLETE", code=code)
+
+
+def quick_cgi(session, cgi, integrity):
+    """只读录中摘要。保留坏行行号，不中断后续状态与秒窗检查。"""
+    name = "quality_and_inputs.jsonl"
+    try:
+        with manifest.regular(session, name).open("rb") as stream:
+            for n, line in enumerate(stream, 1):
+                try:
+                    row = json.loads(line)
+                    if not isinstance(row, dict):
+                        raise ValueError("监视摘要不是对象")
+                    statuses, buckets = row.get("cgi_statuses", []), row.get("cgi_800", [])
+                    events = row.get("cgi_cross_events", [])
+                    if not all(isinstance(part, list) for part in (statuses, buckets, events)):
+                        raise ValueError("CGI 采样摘要不是列表")
+                except (KeyError, TypeError, AttributeError, ValueError, OverflowError) as exc:
+                    reason = f"{name} 第 {n} 行损坏，{exc}"
+                    integrity["evidence_errors"].append(reason)
+                    evidence_gap(cgi.state, "CGI_EVIDENCE_GAP", reason)
+                    continue
+                for item in statuses:
+                    if (not isinstance(item, dict) or type(item.get("arrival_ns")) is not int
+                            or not isinstance(item.get("status"), dict)):
+                        evidence_gap(cgi.state, "CGI_EVIDENCE_GAP", f"{name} 第 {n} 行 CGI 同步状态无效")
+                        continue
+                    cgi.status(item["status"], item["arrival_ns"])
+                cgi.ingest(buckets, events)
+    except (ValueError, OSError) as exc:
+        integrity["evidence_errors"].append(str(exc))
+        evidence_gap(cgi.state, "CGI_EVIDENCE_GAP", str(exc))
+
+
+def inspect_files(session, writer, integrity, report):
+    capture = manifest.read_object(session, "capture.metadata.json")
+    plan = check_plan(capture)
+    if (capture.get("forced_shutdown") is not False or capture.get("ready") is not True
+            or capture.get("passed") is False or capture.get("returncode") not in (0, 130, -2)):
+        report["errors"]["recorder"] = f"未正常录制或退出，{capture.get('error') or '请核对录制器日志'}"
+    report.update(vehicle=plan["vehicle"], profile=plan["profile"],
+                  capture_passed=capture.get("passed"), time_alerts=capture.get("time_alerts", []))
+    boundaries = capture.get("clock_boundaries")
+    if not isinstance(boundaries, dict):
+        boundaries = {}
+    checks = report["time_sync"] = check_clock(session / "clock.jsonl", plan["clock_policy"], boundaries)
+    report["clock"] = checks["master"]["metrics"]
+    for name in ("clock.jsonl", "quality_and_inputs.jsonl"):
+        try:
+            manifest.regular(session, name)
+        except (ValueError, OSError) as exc:
+            integrity["evidence_errors"].append(str(exc))
+    cgi = CGIAnalyzer(SYNC in plan["required"], capture.get("gps_utc_offset_s"))
+    if not writer and SYNC in plan["types"]:
+        quick_cgi(session, cgi, integrity)
+    try:
+        info, paths = manifest.bag_files(session)
+        expected = metadata(info, plan, capture, report)
+        reader = Scanner(plan, report, writer, cgi) if writer else None
+        scan_parts(info, paths, expected, reader, integrity, report, capture.get("topics", {}))
+        if reader:
+            reader.finish()
+    finally:
+        interval = ((report.get("first_ns"), report.get("last_ns")) if writer else
+                    (boundaries.get("recording_started"), boundaries.get("stop_requested")))
+        checks.update(cgi.finish(quick=not writer, interval=interval))
+
+
+def legacy_files(bag, integrity, report):
+    info, paths = manifest.mcap_files(bag)
+    types, expected = {}, {}
+    for entry in info["topics_with_message_count"]:
+        meta = entry["topic_metadata"]
+        name = meta["name"]
+        if name in expected or meta["serialization_format"] != "cdr":
+            raise ValueError(f"历史包话题重复或编码不符 {name}")
+        types[name], expected[name] = meta["type"], entry["message_count"]
+    first, last = bounds(info)
+    custom = info.get("custom_data") or {}
+    vehicle = str(custom.get("vehicle"))
+    vehicle = int(vehicle) if vehicle in ("0", "1") else None
+    report.update(first_ns=first, last_ns=last, message_count=info["message_count"],
+                  counts=expected, vehicle=vehicle, legacy_bag=str(bag))
+    # 未知车号不免检从机，也不把某辆车的配置写成已核实的事实。
+    policy = clock_policy(vehicle if vehicle is not None else 0)
+    if vehicle is None:
+        for role in ("master", "slave"):
+            policy[role]["expected_source"] = None
+    checks = report["time_sync"] = check_clock(bag / "clock.jsonl", policy, {})
+    if vehicle is None:
+        for check in checks.values():
+            evidence_gap(check, "CLOCK_EVIDENCE_GAP", "历史包未记录车号，无法认证授时来源")
+    offset = custom.get("gps_utc_offset_s")
+    if isinstance(offset, str):
+        try:
+            offset = float(offset)
+        except ValueError:
+            report["errors"]["gps_utc_offset_s"] = "历史包 UTC 秒差无效"
+            offset = None
+    enabled = vehicle != 1 and custom.get("profile") != "mapping"
+    cgi = CGIAnalyzer(enabled and custom.get("profile") != "debug", offset if enabled else None)
+    reader = LegacyScanner(types, cgi if enabled else None, report)
+    try:
+        scan_parts(info, paths, expected, reader, integrity, report, {})
+    finally:
+        checks.update(cgi.finish(interval=(first, last)))
+
+
+def time_results(writer, report, checks):
+    full = report["mode"] == "full"
+    certified = full and not report["integrity_errors"] and bool(report["time_sync"])
+    labels = dict(master="主机", slave="从机", cgi_800="CGI 800 帧",
+                  cgi_status="CGI 同步状态", cgi_crosscheck="CGI 状态与 800 配对")
+    for name, item in report["time_sync"].items():
+        item["policy_version"] = CONFIG["policy_version"]
+        label = labels[name]
+        checks.append(f"{label} {item['status']} {item['code'] or ''}".rstrip())
+        for event in item["events"] + item["warnings"]:
+            start, end = event.get("start_ns"), event.get("end_ns")
+            duration = (end - start) / NS if None not in (start, end) and end >= start else None
+            writer.writerow([name, event["reason"], start, end, duration, event["status"], event["code"],
+                             item["evidence_source"], event.get("time_base"), event.get("shard"),
+                             json.dumps(event, ensure_ascii=False, allow_nan=False)])
+            checks.append(f"{label} {event['status']} {event['code']} {event['reason']}")
+        if item["status"] in ("FAIL", "INCOMPLETE"):
+            key = "clock" if name == "master" else name
+            target = "errors" if item["required"] else "optional_issues"
+            report[target][key] = f"{label} {item['status']} {item['code']}"
+        if item["required"] and item["status"] != "PASS":
+            certified = False
+    report["time_certified"] = certified
+    checks.append("时间认证通过" if certified else "未取得完整时间认证")
+
+
+def write_reports(source, output, mode):
+    full = mode != "quick"
+    report = dict(mode=mode, errors={}, optional_issues={}, time_sync={})
+    integrity = dict(full_scan=full, sha256_verified=False, files=[], channels={}, errors=[], evidence_errors=[])
+    with tempfile.TemporaryDirectory(dir=output, prefix=".qa_") as temp:
         work = Path(temp)
         with (work / "segments.csv").open("w", newline="", encoding="utf-8-sig") as stream:
             writer = csv.writer(stream)
-            writer.writerow(["话题", "事件", "开始时间_ns", "结束时间_ns", "秒数"])
+            writer.writerow(["话题或端", "事件", "开始时间_ns", "结束时间_ns", "秒数",
+                             "状态", "代码", "来源", "时间基准", "分片", "明细"])
             try:
-                inspect_files(session, writer if full else None, integrity, report)
-            except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+                if mode == "legacy":
+                    legacy_files(source, integrity, report)
+                else:
+                    inspect_files(source, writer if full else None, integrity, report)
+            except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, OverflowError) as exc:
                 integrity["errors"].append(f"录包结构或元数据异常，{exc}")
-        integrity["passed"] = not integrity["errors"]
-        report["integrity_errors"] = integrity["errors"]
-        report["passed"] = integrity["passed"] and not report["errors"]
-        report["scope"] = "全量扫描，未校验封存 SHA-256" if full else "快检，未全扫消息或校验封存 SHA-256"
-        checks = [report["scope"], "通过" if report["passed"] else "未通过", *integrity["errors"]]
+            integrity["passed"] = not integrity["errors"]
+            report["integrity_errors"] = integrity["errors"]
+            for reason in integrity["evidence_errors"]:
+                report["errors"].setdefault("evidence", reason)
+            checks = []
+            time_results(writer, report, checks)
+        report["passed"] = integrity["passed"] and not report["errors"] and (not full or report["time_certified"])
+        report["scope"] = {"legacy": "历史包只读诊断，未核实完整采集计划和封存记录",
+                           "full": "全量扫描，未校验封存 SHA-256",
+                           "quick": "快检，未全扫消息或校验封存 SHA-256"}[mode]
+        checks[:0] = [report["scope"], "通过" if report["passed"] else "未通过", *integrity["errors"]]
         for key, label in (("errors", "异常"), ("optional_issues", "可选项")):
             checks.extend(f"{label} {name} {reason}" for name, reason in report[key].items())
         (work / "checks.txt").write_text("\n".join(checks) + "\n", encoding="utf-8")
@@ -381,5 +550,33 @@ def inspect_session(session, full=False):
             (work / name).write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
                                      encoding="utf-8")
         for name in ("segments.csv", "integrity.json", "checks.txt", "quality.json"):
-            os.replace(work / name, session / name)
+            os.replace(work / name, output / name)
     return report
+
+
+def inspect_legacy(bag, report_dir):
+    if Path(bag).is_symlink() or Path(report_dir).is_symlink():
+        raise ValueError("历史包和报告目录不能是符号链接")
+    bag = Path(bag).resolve(strict=True)
+    manifest.regular(bag, "metadata.yaml")
+    output = Path(report_dir).resolve()
+    if (output != Path(os.path.abspath(report_dir)) or output.is_relative_to(bag)
+            or bag.is_relative_to(output)):
+        raise ValueError("历史包报告目录必须独立于原包")
+    for parent in (output, *output.parents):
+        if (parent / "metadata.yaml").exists() or (parent / "suite.json").exists():
+            raise ValueError("禁止在录包或冻结套件内写入历史包报告")
+    output.mkdir(parents=True, exist_ok=True)
+    if any(output.iterdir()):
+        raise ValueError("历史包报告目录必须为空")
+    return write_reports(bag, output, "legacy")
+
+
+def inspect_session(session, full=False):
+    session = Path(session).resolve(strict=True)
+    manifest.regular(session, "capture.metadata.json")
+    if (session / "bag").is_symlink() or not (session / "bag").is_dir():
+        raise ValueError("请选择包含实体 bag 子目录的采集会话")
+    if (session / "metadata.yaml").exists():
+        raise ValueError("禁止在原始录包目录中生成质检文件")
+    return write_reports(session, session, "full" if full else "quick")

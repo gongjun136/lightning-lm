@@ -167,6 +167,26 @@ class ArchiveTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             transfer.transfer(self.session, True)
 
+    def test_evidence_tampering_and_incomplete_full_report(self):
+        manifest.seal(self.session)
+        checksums = (self.session / "SHA256SUMS").read_bytes()
+        self.write_json("quality.json", dict(mode="full", passed=False, time_certified=False,
+                                             time_sync=dict(slave=dict(status="INCOMPLETE",
+                                                                       code="CLOCK_EVIDENCE_GAP"))))
+        for name in ("clock.jsonl", "quality_and_inputs.jsonl"):
+            path = self.session / name
+            data = path.read_bytes()
+            path.write_bytes(data + b"{}\n")
+            with self.assertRaisesRegex(ValueError, "封存"):
+                self.archive()
+            path.write_bytes(data)
+        result = self.archive()
+        self.assertEqual(result["row"]["quality_status"], "failed")
+        source = json.loads(Path(result["archive"]).with_suffix(".source.json").read_text())
+        self.assertFalse(source["time_certified"])
+        self.assertEqual(source["quality"]["time_sync"]["slave"]["code"], "CLOCK_EVIDENCE_GAP")
+        self.assertEqual((self.session / "SHA256SUMS").read_bytes(), checksums)
+
     def test_transfer_preview_local_only(self):
         (self.session / "id_rsa").write_text("私钥示例", encoding="utf-8")
         (self.session / "snapshots/credentials").write_text("test")

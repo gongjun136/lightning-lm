@@ -109,6 +109,11 @@ class ReleaseTests(unittest.TestCase):
                 self.assertFalse(allowed(bad))
 
     def test_recording_without_ros_or_workspace(self):
+        sources = {p.name for p in (HERE.parent / "recording").iterdir() if p.suffix in (".py", ".yaml")}
+        self.assertEqual(sources, set(verify["RECORDING"]))
+        cmake = (HERE.parents[1] / "CMakeLists.txt").read_text()
+        self.assertEqual(sources, {line.strip().split("/")[-1] for line in cmake.splitlines()
+                                   if line.strip().startswith("scripts/recording/")})
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             entry = root / "install/lightning_lm/bin/record_sensors.sh"

@@ -110,12 +110,15 @@ class DeployTests(unittest.TestCase):
         for path in paths:
             put(path, (HERE / 'record_sensors.sh').read_text(), True)
             self.assertIn('plan', self.invoke(path, '--help').stdout)
+            self.assertIn('--legacy-bag', self.invoke(path, 'qa', '--help').stdout)
             for action in ('record', 'check'):
                 self.assertIn('--vehicle', self.invoke(path, action, '--help').stdout)
             for vehicle, profile in ((0, 'regression'), (1, 'mapping')):
                 result = self.invoke(path, 'plan', '--vehicle', str(vehicle), '--profile', profile)
                 plan = json.loads(result.stdout)
                 self.assertEqual((plan['vehicle'], plan['profile']), (vehicle, profile))
+                self.assertEqual(plan['clock_policy']['policy_version'], 2)
+                self.assertEqual(plan['clock_policy']['slave'] is None, vehicle == 1)
 
         # 实机子命令使用探针代替 ROS 订阅和录制，检查环境加载次序、参数和版本。
         put(runtime / 'cli.py', PROBE)

@@ -141,7 +141,7 @@ def cgi_frame(data, expected):
         week, millis = struct.unpack_from(">HI", payload)
         if not week or millis >= 604800000:
             raise TimeError("CGI 800 的 GPS 周或周内时间无效")
-        # 只对比相邻历元的时间增量，不把内核接收时间当作 GPS 观测时间。
+        # 返回内核接收时间与 GPS 起点以来的纳秒。UTC 秒差由状态或录制配置提供。
         return stamp, (week * 604800000 + millis) * MS
     return stamp, None
 

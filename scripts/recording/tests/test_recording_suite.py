@@ -21,9 +21,11 @@ sys.path.insert(0, str(HERE.parent))
 import manifest
 import mcap_reader
 import preflight
-from quality import inspect_session, BOOM, STEER, WHEEL, EPOCH
+from quality import inspect_session, inspect_legacy, BOOM, STEER, WHEEL, EPOCH
 import recorder
-from topics import CAN, FRAME_IDS, make_plan
+from topics import CAN, FRAME_IDS, make_plan, SYNC
+from test_cgi_rules import GPS, OFFSET, status
+from test_clock_rules import pair, timesyncd
 import wire
 from wire import NS, MS
 
@@ -98,7 +100,7 @@ def shard(path, events, types, encoding):
                 duration=dict(nanoseconds=last - first), message_count=len(events))
 
 
-def messages(plan, issue):
+def messages(plan, issue, legacy=False):
     for idx, lidar in enumerate(plan["lidars"]):
         for i in range(3):
             t = T0 + i * 100 * MS
@@ -122,28 +124,40 @@ def messages(plan, issue):
             shift = 50 * MS if issue == "poor_pair" else 0
             yield t, STEER, CDR + comm(t + shift) + header(t) + pack("d", 2100.)
     if EPOCH in plan["required"]:
-        for i in range(31):
+        for i in range(1200 if issue == "cgi_step" else 31):
             t = T0 + i * 10 * MS
+            rx = t
+            if issue == "cgi_step":
+                delay = 7.29 if i >= 600 else 0.
+                rx += round(delay * MS)
+                if not i % 100:
+                    record_status = json.dumps(status(i // 100, delay)).encode()
+                    yield t, SYNC, CDR + string(record_status + b"\0")
             for topic, key in FRAME_IDS.items():
                 if issue == "cgi_gap" and key == 806 and 10 <= i < 17:
                     continue
-                payload = struct.pack(">HIH", 2400, 3000 + i * 10, 0)
-                yield t, topic, CDR + header(t) + pack("IBB8sB", key, 0, 8, payload, 1)
+                week, millis = divmod(GPS // MS + i * 10, 604800000)
+                if legacy:
+                    week, millis = 2400, 3000 + i * 10
+                payload = struct.pack(">HIH", week, millis, 0)
+                yield t, topic, CDR + header(rx) + pack("IBB8sB", key, 0, 8, payload, 1)
             if issue != "cgi_gap" or not 10 <= i < 17:
                 yield t, EPOCH, CDR + header(t) + pack("QQ", i, 3 * MS)
         for name in ("/cgi430/driver_status", "/cgi430/navsat_fix", "/cgi430/imu/data_raw", "/cgi430/twist"):
             yield T0, name, CDR + header(T0)
-        yield T0, "/cgi430/time_sync_status", CDR + string(b'{"timestamp_mode":"gps_utc"}\0')
+        if issue != "cgi_step":
+            sync = dict(timestamp_mode="gps_utc") if legacy else status(0, d=0)
+            yield T0, SYNC, CDR + string(json.dumps(sync).encode() + b"\0")
 
 
-def fixture(session, issue="", reference=False, allow=False, *, plan=None, missing=(), silent=()):
+def fixture(session, issue="", reference=False, allow=False, *, plan=None, missing=(), silent=(), legacy=False):
     if plan is None:
         plan = make_plan(0 if reference else 1, "reference" if reference else "regression",
                          allow_missing_can=allow)
     bag = session / "bag"
     bag.mkdir(parents=True)
     types = {t: msg for t, msg in plan["types"].items() if t not in missing}
-    events = sorted(event for event in messages(plan, issue) if event[1] in types and event[1] not in silent)
+    events = sorted(event for event in messages(plan, issue, legacy) if event[1] in types and event[1] not in silent)
     counts = Counter(topic for _, topic, _ in events)
     slices = [0, len(events) // 3, len(events) * 2 // 3, len(events)]
     shards = [shard(bag / f"bag_{n}.mcap", events[slices[i]:slices[i + 1]], types, enc)
@@ -163,6 +177,19 @@ def fixture(session, issue="", reference=False, allow=False, *, plan=None, missi
                    forced_shutdown=False, returncode=0, ready=True,
                    topics={WHEEL: dict(discovered=True, count=10), BOOM: dict(discovered=True)})
     capture["topics"].update({t: dict(discovered=True, count=0) for t in silent})
+    if legacy:
+        capture["plan"] = dict(plan)
+        capture["plan"].pop("clock_policy")
+    else:
+        clocks = pair if plan["vehicle"] == 0 else lambda i: timesyncd(i * NS, i + 1)
+        (session / "clock.jsonl").write_text("".join(json.dumps(clocks(i)) + "\n" for i in range(4)))
+        capture.update(schema_version=2, passed=True,
+                       clock_boundaries=dict(recording_started=0, ready=NS, stop_requested=3*NS, final_sample=3*NS))
+        if SYNC in plan["required"]:
+            capture["gps_utc_offset_s"] = OFFSET
+            inputs = dict(cgi_statuses=[dict(arrival_ns=NS, status=status(0, d=0))],
+                          cgi_800=[dict(first_ns=T0, last_ns=T0+300*MS, count=31, median_ns=0, spikes=0)])
+            (session / "quality_and_inputs.jsonl").write_text(json.dumps(inputs) + "\n")
     (session / "capture.metadata.json").write_text(json.dumps(capture))
     return info
 
@@ -247,7 +274,7 @@ class QualityTests(unittest.TestCase):
                         if topic in silent:
                             monitor.topics[topic]["discovered"] = True
                         elif topic not in missing:
-                            for n in (0, 1):
+                            for n in (0, 1, 2):
                                 monitor.receive(topic, T0 + n, 1., T0)
                     report = monitor.report(1.)
                     self.assertEqual(set(report["missing_required"]), blocked)
@@ -348,6 +375,129 @@ class QualityTests(unittest.TestCase):
         self.assertEqual(set(result["errors"]), {"clock"})
         self.assertEqual(result["clock"]["max_jump_ns"], 729 * MS)
 
+    def test_quick_and_full_clock_replay(self):
+        for vehicle in (0, 1):
+            session = self.root / str(vehicle)
+            fixture(session, plan=make_plan(vehicle, "mapping", 3))
+            with patch.object(mcap_reader, "messages", side_effect=AssertionError):
+                report = inspect_session(session)
+            self.assertTrue(report["passed"])
+            self.assertFalse(report["time_certified"])
+            checks = report["time_sync"]
+            self.assertEqual(checks["master"]["status"], "PASS")
+            self.assertEqual(checks["slave"]["status"], "N/A" if vehicle else "PASS")
+            self.assertEqual(checks["cgi_status"]["status"], "N/A")
+            self.assertTrue(inspect_session(session, True)["time_certified"])
+            path = session / "clock.jsonl"
+            rows = [json.loads(line) for line in path.read_text().splitlines()]
+            rows[1]["wall_ns"] += MS + 1000  # 仍声明 synced=True 且 jump_ns=0
+            if not vehicle:
+                rows[1]["slave"] = dict(error="SSH 未授权")
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            for full in (False, True):
+                result = inspect_session(session, full)
+                self.assertFalse(result["passed"])
+                self.assertFalse(result["integrity_errors"])
+                self.assertEqual(result["time_sync"]["master"]["code"], "CLOCK_DELTA_JUMP")
+                self.assertIn("CLOCK_DELTA_JUMP", (session / "segments.csv").read_text())
+                if not vehicle:
+                    self.assertEqual(result["time_sync"]["slave"]["status"], "INCOMPLETE")
+                    self.assertIn("SSH 未授权", (session / "checks.txt").read_text())
+
+    def test_full_recomputes_across_shards_without_trusting_quick(self):
+        fixture(self.session, "cgi_step", reference=True)
+        quick = inspect_session(self.session)
+        self.assertTrue(quick["passed"])
+        self.assertEqual(quick["time_sync"]["cgi_crosscheck"]["status"], "NOT_RUN")
+        manifest.seal(self.session)
+        report = inspect_session(self.session, True)
+        self.assertFalse(report["passed"])
+        self.assertFalse(report["time_certified"])
+        self.assertFalse(report["integrity_errors"])
+        self.assertEqual(report["time_sync"]["cgi_crosscheck"]["metrics"]["matches"], 12)
+        raw = report["time_sync"]["cgi_800"]
+        self.assertEqual(raw["metrics"]["samples"], 1200)
+        self.assertEqual(raw["code"], "CGI_RX_GPS_STEP")
+        self.assertAlmostEqual(raw["events"][0]["change_ms"], 7.29)
+        self.assertIn("CGI_RX_GPS_STEP", (self.session / "checks.txt").read_text())
+        self.assertEqual(manifest.archive(self.session, self.root / "archive", "合成")["row"]["quality_status"],
+                         "failed")
+
+    def test_broken_evidence_does_not_stop_payload_scan(self):
+        fixture(self.session, reference=True)
+        clock = self.session / "clock.jsonl"
+        for data in (None, "", "bad\n" + clock.read_text()):
+            if data is None:
+                clock.unlink()
+            else:
+                clock.write_text(data)
+            result = inspect_session(self.session, full=True)
+            self.assertEqual(result["time_sync"]["slave"]["status"], "INCOMPLETE")
+            self.assertEqual(result["time_sync"]["cgi_800"]["metrics"]["samples"], 31)
+            self.assertFalse(result["integrity_errors"])
+            self.assertFalse(result["passed"])
+        self.assertIn("第 1 行", (self.session / "checks.txt").read_text())
+
+    def test_old_plan_and_old_clock_not_certified(self):
+        fixture(self.session, reference=True, legacy=True)
+        path = self.session / "capture.metadata.json"
+        saved = json.loads(path.read_text())
+        saved["plan"]["required"].extend(saved["plan"]["optional"])
+        saved["plan"]["optional"] = []
+        path.write_text(json.dumps(saved))
+        result = inspect_session(self.session, True)
+        self.assertFalse(result["integrity_errors"])
+        self.assertFalse(result["time_certified"])
+        self.assertEqual(result["time_sync"]["cgi_status"]["status"], "INCOMPLETE")
+        self.assertEqual(result["time_sync"]["master"]["code"], "CLOCK_EVIDENCE_GAP")
+        self.assertEqual(result["cgi"]["complete"], 30)
+
+    def test_all_statuses_preserved_and_quick_detects_even_after_corrupt_item(self):
+        plan = make_plan(0, "reference")
+        fixture(self.session, plan=plan)
+        monitor = preflight.Monitor(plan)
+        with patch.dict(sys.modules, {"rclpy.serialization": SimpleNamespace(
+                deserialize_message=lambda data, _: SimpleNamespace(data=data))}):
+            monitor.callback(SYNC, "bad", None)
+            monitor.callback(SYNC, json.dumps(status(0)), None)
+            monitor.callback(SYNC, json.dumps(status(1, counters={"standard_msgs_host_stamped": 6})), None)
+        row = monitor.evidence(final=True)
+        self.assertEqual(len(row["cgi_statuses"]), 3)
+        self.assertIn("CGI_HOST_STAMP", row["time_alerts"])
+        self.assertFalse(monitor.evidence()["cgi_statuses"])
+        (self.session / "quality_and_inputs.jsonl").write_text(json.dumps(row))
+        result = inspect_session(self.session)
+        self.assertEqual(result["time_sync"]["cgi_status"]["code"], "CGI_HOST_STAMP")
+        self.assertFalse(result["passed"])
+        self.assertTrue(inspect_session(self.session, True)["time_certified"])
+
+    def test_legacy_bag_read_only_and_frozen_suite(self):
+        fixture(self.session, "cgi_step", reference=True)
+        bag = self.session / "bag"
+        before = {p: (p.stat().st_mtime_ns, manifest.sha256(p)) for p in bag.iterdir()}
+        output = self.root / "evidence"
+        result = subprocess.run([sys.executable, "-B", HERE.parent / "cli.py", "qa", "--full",
+                                 "--legacy-bag", bag, "--report-dir", output], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertFalse(report["time_certified"])
+        self.assertEqual(report["time_sync"]["cgi_800"]["code"], "CGI_RX_GPS_STEP")
+        self.assertEqual(report["time_sync"]["slave"]["status"], "INCOMPLETE")
+        self.assertTrue(json.loads((output / "integrity.json").read_text())["passed"])
+        self.assertEqual(set(p.name for p in output.iterdir()), set(manifest.REPORTS))
+        link = self.root / "link"
+        link.symlink_to(bag)
+        frozen = self.root / "frozen"
+        frozen.mkdir()
+        (frozen / "suite.json").write_text("{}")
+        for bad in (bag, bag / "nested", link, link / "nested", output, frozen / "new"):
+            with self.assertRaises(ValueError):
+                inspect_legacy(bag, bad)
+        with self.assertRaises(ValueError):
+            inspect_legacy(link, self.root / "other")
+        self.assertFalse((frozen / "new").exists())
+        self.assertEqual(before, {p: (p.stat().st_mtime_ns, manifest.sha256(p)) for p in bag.iterdir()})
+
     def test_forced_and_missing(self):
         fixture(self.session)
         path = self.session / "capture.metadata.json"
@@ -396,9 +546,13 @@ class QualityTests(unittest.TestCase):
 if __name__ == "__main__":
     from test_archive import ArchiveTests
     import test_live
+    import test_clock_rules
+    import test_clock_sampling
+    import test_cgi_rules
 
     def load_tests(loader, suite, _):
-        suite.addTests(loader.loadTestsFromModule(test_live))
+        for module in (test_live, test_clock_rules, test_clock_sampling, test_cgi_rules):
+            suite.addTests(loader.loadTestsFromModule(module))
         return suite
 
     unittest.main()

@@ -32,6 +32,7 @@ TESTS = (
 BIN = "install/lightning_lm/lib/lightning_lm/"
 SHARE = "install/lightning_lm/share/lightning_lm/"
 RECORDING = ("cli.py", "topics.py", "preflight.py", "recorder.py", "quality.py", "mcap_reader.py",
+             "clock_sampling.py", "clock_rules.py", "cgi_rules.py",
              "wire.py", "manifest.py", "transfer.py", "profiles.yaml", "qos.yaml")
 MAIN = BIN + "run_loc_online"
 LIB = "install/lightning_lm/lib/liblightning_lm.libs.so"

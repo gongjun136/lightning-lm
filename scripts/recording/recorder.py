@@ -17,7 +17,7 @@ import yaml
 
 from manifest import bag_files
 from mcap_reader import messages
-from preflight import GIB, SYNC, checked_monitor, clock_sample, storage_check
+from preflight import GIB, SYNC, checked_monitor, storage_check
 
 
 def write_json(path, data):
@@ -83,11 +83,12 @@ def new_session(args, plan, report):
     command = ["ros2", "bag", "record", "--storage", "mcap", "-b", "4294967296",
                "--max-cache-size", "268435456", "--output", str(session / "bag"),
                "--qos-profile-overrides-path", str(qos), *plan["required"], *plan["optional"]]
-    capture = dict(schema_version=1, source_host=f"sany-{plan['vehicle']:02d}-master",
+    capture = dict(schema_version=2, source_host=f"sany-{plan['vehicle']:02d}-master",
                    source_path=str(session), bag_path=str(session / "bag"), plan=plan, preflight=report,
                    site=args.site, purpose=args.purpose, notes=args.notes, vehicle=plan["vehicle"],
                    profile=plan["profile"], complete_regression=plan["complete_regression"],
                    calibration_sha256=snapshots(session, report),
+                   gps_utc_offset_s=report["topics"].get(SYNC, {}).get("gps_utc_offset_s"),
                    cgi430_timestamp_mode_recorded=report["topics"].get(SYNC, {}).get("timestamp_mode"),
                    recorder_command=command, duration_seconds=args.duration_seconds,
                    ready=False, returncode=None, forced_shutdown=None, topics={}, passed=False)
@@ -148,26 +149,12 @@ def scan_written(bag, types, required, stop):
     return first
 
 
-def sample_clocks(path, initial, stop):
-    last = initial
-    with path.open("w", encoding="utf-8") as stream:
-        write_sample(stream, last)
-        tick = time.monotonic() + 1
-        while not stop.wait(max(0., tick - time.monotonic())):
-            tick = time.monotonic() + 1
-            last = clock_sample(last)
-            write_sample(stream, last)
-            if not last["synced"]:
-                print("录制期间主机时钟异常，请核查 clock.jsonl。", file=sys.stderr)
-
-
 def monitor_recording(args, session, capture, monitor, node, proc, inputs, stop, pool):
     import rclpy
 
     plan = capture["plan"]
     monitor.reset()
     scan = pool.submit(scan_written, session / "bag", plan["types"], plan["required"], stop)
-    clocks = pool.submit(sample_clocks, session / "clock.jsonl", capture["preflight"]["clock"], stop)
     start = time.monotonic()
     ready, tick = None, 0
     while not stop.is_set():
@@ -184,24 +171,26 @@ def monitor_recording(args, session, capture, monitor, node, proc, inputs, stop,
         report = monitor.report(now)
         fs = os.statvfs(session)
         free = fs.f_bavail * fs.f_frsize
-        write_sample(inputs, dict(report, wall_ns=time.time_ns(), free_bytes=free))
+        write_sample(inputs, dict(report, wall_ns=time.time_ns(), free_bytes=free, **monitor.evidence()))
         if free < 2 * GIB:
             raise RuntimeError("剩余空间低于 2 GiB，已请求停录刷盘")
-        if clocks.done():
-            clocks.result()
+        healthy = monitor.clocks.healthy()
         if ready is not None:
             if report["missing_required"]:
                 print("录中输入异常", report["missing_required"], file=sys.stderr, flush=True)
             continue
-        if scan.done() and not report["missing_required"] and not stop.is_set():
+        if healthy and scan.done() and not report["missing_required"] and not stop.is_set():
             written = scan.result()
             if set(written) == set(plan["required"]):
                 ready = time.monotonic()
+                capture["clock_boundaries"]["ready"] = time.monotonic_ns()
                 capture.update(ready=True, recorder_ready_ns=time.time_ns(), first_written_ns=written)
                 write_json(session / "capture.metadata.json", capture)
                 print("全部必录话题已实收并写入 MCAP。常规采集先静止 10–15 秒，"
                       "结束前再静止 10–15 秒，按一次 Ctrl-C 后等待刷盘。", file=sys.stderr, flush=True)
         if ready is None and now - start >= args.wait_seconds:
+            if not healthy:
+                raise RuntimeError("未取得连续有效授时证据，无法就绪，请核查 clock.jsonl")
             raise RuntimeError(f"等待录制器写入全部必录话题超时，请查 recorder.log 和输入 {report['missing_required']}")
     return "收到停止信号"
 
@@ -212,8 +201,10 @@ def record(args, plan):
         print(f"正在启动录制器 {session}，请等待就绪提示。", file=sys.stderr, flush=True)
         with ((session / "recorder.log").open("wb") as log,
               (session / "quality_and_inputs.jsonl").open("w", encoding="utf-8") as inputs,
-              ThreadPoolExecutor(max_workers=2) as pool):
+              ThreadPoolExecutor(max_workers=1) as pool):
             capture["capture_start_ns"] = time.time_ns()
+            boundaries = capture["clock_boundaries"] = dict(recording_started=time.monotonic_ns(), ready=None)
+            monitor.clocks.start_recording(session / "clock.jsonl", boundaries)
             proc = subprocess.Popen(capture["recorder_command"], stdin=subprocess.DEVNULL,
                                     stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             try:
@@ -222,9 +213,17 @@ def record(args, plan):
             except (ValueError, RuntimeError, OSError) as exc:
                 capture["error"] = str(exc)
             finally:
+                boundaries["stop_requested"] = time.monotonic_ns()
                 stop.set()
-                capture["topics"] = monitor.topics
-                forced = stop_recorder(proc)
+                try:
+                    # 先补最后一行，再让录制器刷盘。远端只取已收到的样本。
+                    monitor.clocks.finish()
+                    write_sample(inputs, dict(wall_ns=time.time_ns(), final=True, **monitor.evidence(final=True)))
+                finally:
+                    forced = stop_recorder(proc)
+                capture.update(topics=monitor.topics, time_certified=False,
+                               time_warnings=sorted(monitor.warnings | monitor.clocks.warnings),
+                               time_alerts=sorted(monitor.alerts | monitor.clocks.alerts))
                 capture.update(returncode=proc.returncode, forced_shutdown=forced, capture_end_ns=time.time_ns())
                 write_json(session / "capture.metadata.json", capture)
         try:
@@ -243,4 +242,5 @@ def record(args, plan):
         write_json(session / "capture.metadata.json", capture)
         return {key: capture[key] for key in ("source_path", "ready", "passed", "returncode", "forced_shutdown",
                                               "missing_required", "missing_optional", "stop_reason",
+                                              "time_alerts", "time_warnings", "time_certified",
                                               "error", "metadata_error") if key in capture}

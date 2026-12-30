@@ -1,9 +1,13 @@
+policy_version: 2
 vehicles:
   0:
     domain_id: 42
     layout: MASTER AND SLAVE
     receivers: [master/eth3, master/eth1, master/eth2, slave/eth3]
     cgi430: slave/can1
+    clock:
+      master: {service: chrony, expected_source: 192.168.44.101, interface: eth10}
+      slave: {service: chrony, expected_source: 192.168.10.50, interface: eth2}
     # reference 和 regression 仍订阅这两路车体惯性帧，设备无输出时允许录制。
     optional_cgi_frames: [809, 812]
   1:
@@ -11,6 +15,9 @@ vehicles:
     layout: MASTER
     receivers: [master/eth1, master/eth3, master/eth2, master/eth11]
     cgi430: null
+    clock:
+      master: {service: auto, expected_source: 192.168.44.101, interface: eth10}
+      slave: null
 
 # 顺序与定位配置相同。显式三路采集时去掉最后的后雷达。
 lidars:

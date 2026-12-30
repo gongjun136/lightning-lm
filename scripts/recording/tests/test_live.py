@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from types import SimpleNamespace as Obj
 import unittest
 from unittest.mock import Mock, call, patch
@@ -18,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import preflight as pf
 import recorder
 from topics import make_plan
+from test_clock_rules import timesyncd
 
 
 class TestLive(unittest.TestCase):
@@ -178,7 +180,10 @@ class TestLive(unittest.TestCase):
             decode.return_value.work_seq = 2
             monitor.decode(front["heartbeat"], b"", None, 1.1)
             decode.return_value = Obj(data=json.dumps(dict(timestamp_mode="gps_utc", gps_time_valid=True,
-                                                           gps_time_fresh=True, gps_epoch_seq=1)))
+                                                           gps_time_fresh=True, gps_epoch_seq=1,
+                                                           gps_time_fallback="drop", gps_utc_offset_s=18,
+                                                           require_same_gps_epoch=True, last_rx_minus_gps_ms=7.,
+                                                           counters={"standard_msgs_host_stamped": 0})))
             monitor.decode(pf.SYNC, b"", None, 1.)
             with self.assertRaisesRegex(ValueError, "CGI"):
                 monitor.decode(pf.SYNC, b"", None, 2.)
@@ -237,6 +242,7 @@ class TestLive(unittest.TestCase):
     def test_low_disk_stops_before_ready(self):
         monitor = Mock()
         monitor.report.return_value = {"missing_required": {}}
+        monitor.evidence.return_value = {}
         proc = Mock()
         proc.poll.return_value = None
         capture = dict(plan=self.plan, preflight=dict(clock={}), ready=False)
@@ -246,6 +252,40 @@ class TestLive(unittest.TestCase):
                 recorder.monitor_recording(Obj(), self.root, capture, monitor, None, proc,
                                            io.StringIO(), threading.Event(), Mock())
             self.assertFalse(capture["ready"])
+
+    def test_clock_stream_distinguishes_recording_and_flush(self):
+        path = self.root / "clock.jsonl"
+        queried = threading.Event()
+        preflight = threading.Event()
+        boundaries = {}
+
+        def sample(previous, policy, monitor):
+            seq = previous["seq"] + 1 if previous else 1
+            stamp = time.monotonic_ns()
+            if not previous:
+                preflight.set()
+            elif boundaries and stamp >= boundaries["recording_started"]:
+                queried.set()
+            return timesyncd(stamp, seq, step_events=[stamp] if "stop_requested" in boundaries else [])
+
+        with (patch.object(pf, "SlaveSampler", side_effect=AssertionError),
+              patch.object(pf, "clock_sample", side_effect=sample),
+              patch.object(sys, "stderr", io.StringIO()),
+              pf.ClockStream(self.plan["clock_policy"]).sampling() as clocks):
+            self.assertTrue(preflight.wait(2))
+            boundaries["recording_started"] = time.monotonic_ns()
+            clocks.start_recording(path, boundaries)
+            self.assertTrue(queried.wait(2))
+            boundaries["stop_requested"] = time.monotonic_ns()
+            clocks.finish()
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        self.assertGreaterEqual(len(rows), 2)
+        self.assertIsNone(rows[0]["jump_ns"])
+        self.assertGreaterEqual(rows[0]["monotonic_ns"], boundaries["recording_started"])
+        self.assertEqual(rows[-1]["monotonic_ns"], boundaries["final_sample"])
+        self.assertGreaterEqual(boundaries["final_sample"], boundaries["stop_requested"])
+        self.assertNotIn("slave", rows[-1])
+        self.assertIn("CLOCK_STEP", clocks.alerts)
 
 
 if __name__ == "__main__":

@@ -229,6 +229,7 @@ def build(install, loc, output, workspace):
                         "录包入口权限必须是 0755")
                 recording = dest / package / "share/lightning_lm/scripts/recording"
                 for name in ("cli.py", "topics.py", "preflight.py", "recorder.py", "quality.py",
+                             "clock_sampling.py", "clock_rules.py", "cgi_rules.py",
                              "mcap_reader.py", "wire.py", "manifest.py", "transfer.py", "profiles.yaml", "qos.yaml"):
                     require((recording / name).is_file(), f"录包工具缺少 {name}")
             info = dict(schema=1, component=module, architecture="aarch64", packages=packages,

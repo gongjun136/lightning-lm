@@ -64,13 +64,17 @@ def parser():
     mode = qa.add_mutually_exclusive_group(required=True)
     mode.add_argument("--quick", action="store_true", help="核对元数据、首尾和分片")
     mode.add_argument("--full", action="store_true", help="流式扫描所有消息，压缩块使用系统 libzstd")
+    source = qa.add_mutually_exclusive_group(required=True)
+    source.add_argument("--session", type=Path, help="含 bag 与 capture.metadata.json 的会话目录")
+    source.add_argument("--legacy-bag", type=Path, help="只读诊断历史 MCAP 目录，须用 --full")
+    qa.add_argument("--report-dir", type=Path, help="历史包报告的独立空目录")
     seal = command("seal", "核对质检结果并按分片顺序生成 SHA256SUMS")
     archive = command("archive", "校验封存清单、归档并登记到指定数据根目录")
     archive.add_argument("--dataset-root", required=True, type=Path, help="正式数据根目录")
     archive.add_argument("--site-name-zh", required=True, help="场地中文名")
     transfer = command("transfer-50", "传至 50 服务器，核验后改名")
     transfer.add_argument("--dry-run", action="store_true", help="只预览本地计划，不建立连接")
-    for sub in (qa, seal, archive, transfer):
+    for sub in (seal, archive, transfer):
         sub.add_argument("--session", type=Path, required=True, help="含 bag 与 capture.metadata.json 的会话目录")
     return root
 
@@ -97,7 +101,13 @@ def run(args):
         return record(args, plan)
 
     if args.command == "qa":
-        from quality import inspect_session
+        from quality import inspect_session, inspect_legacy
+        if args.legacy_bag:
+            if not args.full or not args.report_dir:
+                raise ValueError("--legacy-bag 要求 --full 和独立的 --report-dir")
+            return inspect_legacy(args.legacy_bag, args.report_dir)
+        if args.report_dir:
+            raise ValueError("--report-dir 只用于 --legacy-bag")
         return inspect_session(args.session, full=args.full)
     if args.command == "seal":
         from manifest import seal

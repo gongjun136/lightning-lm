@@ -42,9 +42,14 @@ def regular(root, name):
 
 def bag_files(session):
     """返回 ROS 2 元数据与按 relative_file_paths 原序排列的绝对分片路径。"""
-    session = Path(session).absolute()
+    return mcap_files(Path(session).absolute() / "bag")
+
+
+def mcap_files(bag):
+    if bag.is_symlink() or not bag.is_dir():
+        raise ValueError("请选择实体 MCAP 录包目录")
     try:
-        data = yaml.safe_load(regular(session, "bag/metadata.yaml").read_text(encoding="utf-8"))
+        data = yaml.safe_load(regular(bag, "metadata.yaml").read_text(encoding="utf-8"))
     except yaml.YAMLError as exc:
         raise ValueError(f"metadata.yaml 解析失败 {exc}") from exc
     info = data.get("rosbag2_bagfile_information") if isinstance(data, dict) else None
@@ -54,8 +59,8 @@ def bag_files(session):
     if not isinstance(names, list) or not names or not all(
             isinstance(name, str) and name.endswith(".mcap") for name in names):
         raise ValueError("relative_file_paths 必须为非空 MCAP 分片列表")
-    paths = [regular(session, f"bag/{name}") for name in names]
-    if len(set(names)) != len(paths) or set((session / "bag").rglob("*.mcap")) != set(paths):
+    paths = [regular(bag, name) for name in names]
+    if len(set(names)) != len(paths) or set(bag.rglob("*.mcap")) != set(paths):
         raise ValueError("分片重复或目录中存在未登记的分片")
     return info, paths
 
@@ -164,6 +169,7 @@ def _registration(capture, info, topics, report, files, auxiliary, relative, sit
                   lidar_count=len(lidars), lidar_topics=lidars, imu_topics=imus,
                   has_cgi430=rig.endswith("_cgi430"), vehicle=capture.get("vehicle"),
                   profile=capture.get("profile"), complete_regression=plan.get("complete_regression"),
+                  time_certified=report.get("time_certified", False),
                   cgi430_timestamp_mode_recorded=capture.get("cgi430_timestamp_mode_recorded"),
                   calibration_sha256=capture.get("calibration_sha256"),
                   total_bag_bytes=sum(f["bytes"] for f in files), files=files,

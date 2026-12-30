@@ -12,6 +12,14 @@ CONFIG = load("profiles.yaml")
 QOS = load("qos.yaml")
 CAN = CONFIG["can"]
 FRAME_IDS = {"/cgi430/" + name: key for key, (name, _) in CONFIG["cgi_frames"].items()}
+SYNC = "/cgi430/time_sync_status"
+
+
+def clock_policy(vehicle):
+    endpoints = CONFIG["vehicles"][vehicle]["clock"]
+    return dict(policy_version=CONFIG["policy_version"], **{
+        role: dict(settings, vehicle=vehicle, role=role) if settings else None
+        for role, settings in endpoints.items()})
 
 
 def make_plan(vehicle, profile, lidar_count=4, allow_missing_can=False, require_fixed=False):
@@ -73,6 +81,7 @@ def make_plan(vehicle, profile, lidar_count=4, allow_missing_can=False, require_
     if "/tf_static" in types:
         qos["/tf_static"] = dict(QOS["/tf_static"])
     return dict(vehicle=vehicle, profile=profile, domain_id=topology["domain_id"],
+                clock_policy=clock_policy(vehicle),
                 layout=topology["layout"], cgi430=topology["cgi430"], lidar_count=lidar_count,
                 lidars=lidars, omitted_roles=["rear"] if lidar_count == 3 else [],
                 required=list(required), optional=list(optional), forbidden=forbidden,
