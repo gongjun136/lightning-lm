@@ -11,7 +11,7 @@ import tempfile
 import manifest
 import mcap_reader
 from cgi_rules import CGIAnalyzer
-from clock_rules import check_clock
+from clock_rules import check_clock, Eth10Audit, LABEL
 from topics import CONFIG, FRAME_IDS, SYNC, clock_policy, make_plan
 import wire
 from wire import MS, NS, TimeError
@@ -415,6 +415,14 @@ def quick_cgi(session, cgi, integrity):
         evidence_gap(cgi.state, "CGI_EVIDENCE_GAP", str(exc))
 
 
+def read_clocks(path, policy, boundaries, report):
+    network = Eth10Audit(report["vehicle"])
+    checks = check_clock(path, policy, boundaries, eth10=network)
+    report["eth10_congestion"] = network.result()
+    report["time_sync"] = checks
+    return checks
+
+
 def inspect_files(session, writer, integrity, report):
     capture = manifest.read_object(session, "capture.metadata.json")
     plan = check_plan(capture)
@@ -426,7 +434,7 @@ def inspect_files(session, writer, integrity, report):
     boundaries = capture.get("clock_boundaries")
     if not isinstance(boundaries, dict):
         boundaries = {}
-    checks = report["time_sync"] = check_clock(session / "clock.jsonl", plan["clock_policy"], boundaries)
+    checks = read_clocks(session / "clock.jsonl", plan["clock_policy"], boundaries, report)
     report["clock"] = checks["master"]["metrics"]
     for name in ("clock.jsonl", "quality_and_inputs.jsonl"):
         try:
@@ -469,7 +477,7 @@ def legacy_files(bag, integrity, report):
     if vehicle is None:
         for role in ("master", "slave"):
             policy[role]["expected_source"] = None
-    checks = report["time_sync"] = check_clock(bag / "clock.jsonl", policy, {})
+    checks = read_clocks(bag / "clock.jsonl", policy, {}, report)
     if vehicle is None:
         for check in checks.values():
             evidence_gap(check, "CLOCK_EVIDENCE_GAP", "历史包未记录车号，无法认证授时来源")
@@ -515,6 +523,70 @@ def time_results(writer, report, checks):
     checks.append("时间认证通过" if certified else "未取得完整时间认证")
 
 
+def network_results(writer, report, checks):
+    network = report.get("eth10_congestion")
+    if not network:
+        return
+    status = network["status"]
+    checks.append(f"eth10 拥塞检查 {status}" + ("（仅供参考）" if network["informational_only"] else ""))
+    if status == "FAIL":
+        report["errors"]["eth10_congestion"] = "eth10 新增丢包或持续高延迟"
+
+    def summary(series, center):
+        if not series:
+            return "N/A"
+        return "/".join(f"{series[key]:.3f}" for key in (center, "p95", "max"))
+
+    def count(value):
+        return value if value is not None else "N/A"
+
+    for role, label in LABEL.items():
+        if role not in network:
+            continue
+        data = network[role]
+        peak = data["softirq_peak_pct"]
+        softirq = f"{peak:.3f}%" if peak is not None else "N/A"
+        if not data["available_samples"]:
+            checks.append(f"{label} eth10 {data['status']}，无可用网口样本，软中断峰值 {softirq}")
+            continue
+        source = data["counter_source"] or "N/A"
+        if source == "mixed":
+            source += "（" + "、".join(f"{k} {n} 次" for k, n in data["counter_source_samples"].items()) + "）"
+        checks.append(f"{label} eth10 {data['status']}，可用 {data['available_samples']}/{data['samples']}，"
+                      f"driver={data['driver'] or 'N/A'}，counter_source={source}，"
+                      f"高吞吐 {data['high_throughput_samples']} 次，"
+                      f"RTT 中位/P95/最大 {summary(data['rtt_ms'], 'median')} ms，"
+                      f"探测错误 {data['rtt_errors']} 次，软中断峰值 {softirq}")
+        checks.append(f"  sysfs 收发合计均值/P95/最大 {summary(data['total_mbps'], 'mean')} MB/s，"
+                      f"收/发新增丢包 {count(data['rx_dropped'])}/{count(data['tx_dropped'])}，"
+                      f"新增 FIFO 错误 {count(data['fifo_errors'])}")
+        if data["sysfs_counters_frozen_zero"]:
+            checks.append("  sysfs_counters_frozen_zero=true，收发字节和丢包计数连续为零，"
+                          "该时段已排除这些读数，无法据此判断接收侧是否丢包")
+        if data["qdisc_tx_mbps"] or data["qdisc_dropped_total"] is not None or data["qdisc_errors"]:
+            checks.append(f"  qdisc 仅统计本端发送，qdisc_tx_mbps 均值/P95/最大 "
+                          f"{summary(data['qdisc_tx_mbps'], 'mean')} MB/s，"
+                          f"qdisc_dropped_total={count(data['qdisc_dropped_total'])}")
+        if data["qdisc_errors"]:
+            checks.append(f"  qdisc 读取失败 {data['qdisc_errors']} 次，最近错误 {data['last_qdisc_error']}")
+        if data.get("excluded_preflight_interval"):
+            checks.append(f"{label}的首段差分起点未录入，本次统计已排除该段")
+        for snapshot in data.get("throughput_snapshots", []):
+            checks.append(f"  {label}高吞吐快照 " + json.dumps(snapshot, ensure_ascii=False, allow_nan=False))
+    for event in network["events"]:
+        reason = "、".join(event["reasons"])
+        start, end = event["start_ns"], event["end_ns"]
+        duration = (end - start) / NS if None not in (start, end) else None
+        detail = json.dumps(event, ensure_ascii=False, allow_nan=False)
+        writer.writerow(["eth10", reason, start, end, duration, event["status"], "ETH10_CONGESTION",
+                         "clock.jsonl", event["time_base"], "", detail])
+        checks.append(f"{LABEL[event['role']]} eth10 {event['status']} 单调时间 {start}–{end} ns，{reason}，"
+                      f"sysfs 新增丢包 {count(event['dropped'])}，"
+                      f"qdisc 本端新增丢弃 {count(event['qdisc_dropped'])}，新增 FIFO 错误 {event['fifo_errors']}")
+        for snapshot in event["snapshots"]:
+            checks.append("  快照 " + json.dumps(snapshot, ensure_ascii=False, allow_nan=False))
+
+
 def write_reports(source, output, mode):
     full = mode != "quick"
     report = dict(mode=mode, errors={}, optional_issues={}, time_sync={})
@@ -538,6 +610,7 @@ def write_reports(source, output, mode):
                 report["errors"].setdefault("evidence", reason)
             checks = []
             time_results(writer, report, checks)
+            network_results(writer, report, checks)
         report["passed"] = integrity["passed"] and not report["errors"] and (not full or report["time_certified"])
         report["scope"] = {"legacy": "历史包只读诊断，未核实完整采集计划和封存记录",
                            "full": "全量扫描，未校验封存 SHA-256",

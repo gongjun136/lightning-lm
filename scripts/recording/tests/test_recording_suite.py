@@ -18,6 +18,7 @@ import yaml
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
+import clock_sampling
 import manifest
 import mcap_reader
 import preflight
@@ -382,12 +383,15 @@ class QualityTests(unittest.TestCase):
             with patch.object(mcap_reader, "messages", side_effect=AssertionError):
                 report = inspect_session(session)
             self.assertTrue(report["passed"])
+            self.assertEqual(report["eth10_congestion"]["status"], "NOT_RECORDED")
             self.assertFalse(report["time_certified"])
             checks = report["time_sync"]
             self.assertEqual(checks["master"]["status"], "PASS")
             self.assertEqual(checks["slave"]["status"], "N/A" if vehicle else "PASS")
             self.assertEqual(checks["cgi_status"]["status"], "N/A")
-            self.assertTrue(inspect_session(session, True)["time_certified"])
+            old = inspect_session(session, True)
+            self.assertTrue(old["time_certified"])
+            self.assertEqual(old["eth10_congestion"]["status"], "NOT_RECORDED")
             path = session / "clock.jsonl"
             rows = [json.loads(line) for line in path.read_text().splitlines()]
             rows[1]["wall_ns"] += MS + 1000  # 仍声明 synced=True 且 jump_ns=0
@@ -403,6 +407,107 @@ class QualityTests(unittest.TestCase):
                 if not vehicle:
                     self.assertEqual(result["time_sync"]["slave"]["status"], "INCOMPLETE")
                     self.assertIn("SSH 未授权", (session / "checks.txt").read_text())
+
+    def test_qa_eth10_both_vehicles_and_modes(self):
+        for vehicle in (0, 1):
+            session = self.root / str(vehicle)
+            fixture(session, plan=make_plan(vehicle, "mapping", 3))
+            path = session / "clock.jsonl"
+            rows = [json.loads(line) for line in path.read_text().splitlines()]
+            for i, row in enumerate(rows):
+                row["eth10_net"] = dict(available=True, rx_mbps=2, tx_mbps=4, rx_dropped_delta=int(i == 1),
+                                        tx_dropped_delta=0, fifo_errors_delta=0)
+                row["host_load"] = dict(softirq_pct=3.)
+            rows[1]["eth10_net"]["snapshot"] = dict(qdisc=["backlog 3b 1p"],
+                                                     top_cpu=[dict(name="rosbag2", pid=123, cpu_pct=50)])
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            network = []
+            for mode in ("quick", "full"):
+                result = subprocess.run([sys.executable, "-B", HERE.parent / "cli.py", "qa", "--" + mode,
+                                         "--session", session], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0 if vehicle else 1, result.stderr)
+                report = json.loads((session / "quality.json").read_text())
+                self.assertEqual(report, json.loads(result.stdout))
+                self.assertEqual(report["time_certified"], mode == "full")
+                self.assertEqual(report["passed"], vehicle == 1)
+                self.assertEqual("eth10_congestion" in report["errors"], vehicle == 0)
+                section = report["eth10_congestion"]
+                network.append(section)
+                self.assertEqual(section["status"], "INFO" if vehicle else "FAIL")
+                self.assertEqual(section["events"][0]["status"], section["status"])
+                self.assertIsNone(section["master"]["rtt_ms"])
+                self.assertEqual(section["master"]["counter_source"], "sysfs")
+                self.assertIsNone(section["master"]["qdisc_dropped_total"])
+                self.assertEqual(section["events"][0]["snapshots"][0]["top_cpu"][0]["name"], "rosbag2")
+                checks = (session / "checks.txt").read_text()
+                for token in ("eth10", "新增丢包", "backlog 3b", "rosbag2", "6.000 MB/s", "RTT 中位/P95/最大 N/A"):
+                    self.assertIn(token, checks)
+                self.assertIn("ETH10_CONGESTION", (session / "segments.csv").read_text())
+            self.assertEqual(*network)
+
+    def test_tvnet_sample_to_clock_jsonl_and_qa(self):
+        plan = make_plan(0, "mapping", 3)
+        fixture(self.session, plan=plan)
+        path = self.session / "clock.jsonl"
+        stats = self.root / "statistics"
+        stats.mkdir()
+        for key in (*clock_sampling.ETH10_COUNTERS, "rx_fifo_errors", "tx_fifo_errors"):
+            (stats / key).write_text("0")
+        sampler = clock_sampling.Eth10Sampler(plan["clock_policy"]["master"])
+        rows = [pair(i) for i in range(4)]
+        commands = []
+        for i in range(len(rows)):
+            commands.extend([f"qdisc pfifo_fast 0: root\n Sent {i*1000000} bytes {i*100} pkt "
+                             f"(dropped {5 if i == 0 else 7}, overlimits 0 requeues 0)\n backlog 0b 0p",
+                             "time=0.2 ms"])
+        with (patch.object(clock_sampling, "ETH10_STATS", stats),
+              patch.object(clock_sampling, "_eth10_driver", return_value="tvnet"),
+              patch.object(clock_sampling, "_command", side_effect=commands),
+              patch.object(clock_sampling, "_host_load", return_value=dict(softirq_pct=4.2)),
+              patch.object(clock_sampling, "_top_cpu", return_value=[dict(name="rosbag2")]),
+              patch.object(clock_sampling.time, "monotonic_ns", side_effect=[i*NS for i in range(4)])):
+            for row in rows:
+                row.update(sampler.sample())
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        for full in (False, True):
+            report = inspect_session(self.session, full)
+            self.assertFalse(report["passed"])
+            self.assertEqual(report["time_certified"], full)
+            self.assertEqual(set(report["errors"]), {"eth10_congestion"})
+            section = report["eth10_congestion"]
+            self.assertEqual(section["status"], "FAIL")
+            self.assertEqual(section["qdisc_scope"], "local_tx_only")
+            data = section["master"]
+            self.assertEqual(data["driver"], "tvnet")
+            self.assertEqual(data["counter_source"], "qdisc")
+            self.assertTrue(data["sysfs_counters_frozen_zero"])
+            self.assertIsNone(data["rx_dropped"])
+            self.assertIsNone(data["total_mbps"])
+            self.assertEqual(data["qdisc_tx_mbps"]["mean"], 1)
+            self.assertEqual(data["qdisc_dropped_total"], 2)
+            self.assertEqual(data["rtt_ms"]["median"], .2)
+            self.assertEqual(data["softirq_peak_pct"], 4.2)
+            event, = section["events"]
+            self.assertEqual(event["snapshots"][0]["top_cpu"][0]["name"], "rosbag2")
+            checks = (self.session / "checks.txt").read_text()
+            for token in ("driver=tvnet", "counter_source=qdisc", "sysfs_counters_frozen_zero=true",
+                          "无法据此判断接收侧是否丢包", "qdisc 仅统计本端发送", "qdisc_dropped_total=2",
+                          "qdisc_tx_mbps 均值/P95/最大 1.000/1.000/1.000 MB/s", "软中断峰值 4.200%"):
+                self.assertIn(token, checks)
+            self.assertIn("qdisc 本端发送队列新增丢弃", (self.session / "segments.csv").read_text())
+
+    def test_eth10_rtt_failure_does_not_affect_time_certification(self):
+        fixture(self.session, plan=make_plan(0, "mapping", 3))
+        path = self.session / "clock.jsonl"
+        for count, status, passed in ((1, "WARN", True), (3, "FAIL", False)):
+            rows = [dict(pair(i), eth10_net=dict(available=True, rtt_ms=11 if i < count else 1))
+                    for i in range(4)]
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            for full in (False, True):
+                report = inspect_session(self.session, full)
+                self.assertEqual(report["passed"], passed)
+                self.assertEqual(report["eth10_congestion"]["status"], status)
+                self.assertEqual(report["time_certified"], full)
 
     def test_full_recomputes_across_shards_without_trusting_quick(self):
         fixture(self.session, "cgi_step", reference=True)

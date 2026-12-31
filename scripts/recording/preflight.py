@@ -15,7 +15,7 @@ from xml.etree import ElementTree as ET
 
 import yaml
 
-from clock_sampling import clock_sample, StepMonitor, SlaveSampler
+from clock_sampling import clock_sample, Eth10Sampler, StepMonitor, SlaveSampler
 from clock_rules import ClockAudit
 from cgi_rules import CGIAnalyzer, valid_status
 from topics import FRAME_IDS, SYNC
@@ -127,9 +127,10 @@ def storage_check(root, expected_mount, duration_seconds):
 class ClockStream:
     """预检与录制共用同一条采样线程。切换文件只在采样线程中执行。"""
 
-    def __init__(self, policy, provider=None):
+    def __init__(self, policy, provider=None, eth10_peer=None):
         self.policy = policy
         self.provider = provider
+        self.eth10_peer = eth10_peer
         self.begin = threading.Event()
         self.stop = threading.Event()
         self.wakeup = threading.Event()
@@ -167,6 +168,7 @@ class ClockStream:
                 first = self.begin.is_set() and stream is None
                 if first:
                     stream = stack.enter_context(self.path.open("x", encoding="utf-8"))
+                    network = stack.enter_context(Eth10Sampler(self.policy["master"], self.eth10_peer))
                     audit = ClockAudit(self.policy, self.boundaries)
                     tick = time.monotonic()
                 if ending and stream is None:
@@ -196,6 +198,7 @@ class ClockStream:
                 if ending:
                     self.boundaries["final_sample"] = row["monotonic_ns"]
                 if stream:
+                    network.attach(row)
                     stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
                     stream.flush()
                 audit.add(row)
@@ -453,7 +456,7 @@ def checked_monitor(args, plan):
         node = rclpy.create_node(f"sany_capture_monitor_{os.getpid()}")
         monitor = Monitor(plan)
         monitor.subscribe(node)
-        with ClockStream(plan["clock_policy"]).sampling() as clocks:
+        with ClockStream(plan["clock_policy"], eth10_peer=getattr(args, "eth10_peer", None)).sampling() as clocks:
             monitor.clocks = clocks
             deadline = time.monotonic() + args.wait_seconds
             next_check = 0

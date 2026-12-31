@@ -4,10 +4,11 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import clock_sampling as cs
@@ -252,6 +253,285 @@ class TestClockSampling(unittest.TestCase):
                 self.assertEqual(row["monotonic_ns"], 222)
                 self.assertIsNone(slave.error)
             self.assertFalse(slave.thread.is_alive())
+
+
+class Eth10SamplingTests(unittest.TestCase):
+    tc = call("tc", "-s", "qdisc", "show", "dev", "eth10", timeout=.25)
+
+    @staticmethod
+    def qdisc(size, drops=0, over=0, requeues=0):
+        return (f"qdisc mq 0: root refcnt 2\n Sent {size} bytes 103 pkt "
+                f"(dropped {drops}, overlimits {over} requeues {requeues})\n"
+                f" backlog 1.5Kb 2p requeues {requeues}\n")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.proc = Path(tmp.name)
+        self.stats = self.proc / "statistics"
+        self.stats.mkdir()
+        for key in ("rx_bytes", "tx_bytes", "rx_dropped", "tx_dropped", "rx_fifo_errors", "tx_fifo_errors"):
+            (self.stats / key).write_text("0\n")
+        (self.proc / "stat").write_text("cpu 10 0 20 50 10 3 7 0 50 30\ncpu0 0 0 0\n")
+        (self.proc / "softirqs").write_text(" CPU0 CPU1\n NET_TX: 10 20\n NET_RX: 20 40\n")
+        self.replace("PROC", self.proc)
+        self.replace("ETH10_STATS", self.stats)
+        self.driver = self.proc / "device" / "driver"
+        self.driver.parent.mkdir()
+        self.driver.symlink_to("/drivers/dummy")
+        self.command = self.replace("_command", Mock(side_effect=lambda cmd, *a, **kw:
+                                    "64 bytes time=0.101 ms" if cmd == "ping" else self.qdisc(0)))
+
+    def replace(self, name, value):
+        target = patch.object(cs, name, value)
+        self.addCleanup(target.stop)
+        return target.start()
+
+    def test_counters_cpu_and_softirq(self):
+        sampler = cs.Eth10Sampler(MASTER)
+        with patch.object(time, "monotonic_ns", side_effect=[0, 2_000_000_000, 3_000_000_000]):
+            baseline = sampler.sample()
+            self.assertNotIn("rx_mbps", baseline["eth10_net"])
+            self.assertNotIn("cpu_pct", baseline["host_load"])
+            (self.stats / "rx_bytes").write_text("3000000")
+            (self.stats / "tx_bytes").write_text("2000000")
+            (self.proc / "stat").write_text("cpu 20 0 40 100 20 6 14 0 70 60\n")
+            (self.proc / "softirqs").write_text(" NET_TX: 15 21\n NET_RX: 22 50\n")
+            item = sampler.sample()
+            net, load = item["eth10_net"], item["host_load"]
+            self.assertEqual([net["rx_mbps"], net["tx_mbps"], net["rtt_ms"]], [1.5, 1., .101])
+            self.assertEqual([net[k + "_delta"] for k in ("rx_dropped", "tx_dropped", "fifo_errors")], [0]*3)
+            self.assertEqual([load[k] for k in ("cpu_pct", "softirq_pct", "net_rx_delta", "net_tx_delta")],
+                             [40, 7, 12, 6])
+            self.assertNotIn("snapshot", net)
+            self.command.assert_called_with("ping", "-n", "-I", "eth10", "-c", "1", "-W", "1",
+                                            "192.168.44.101", timeout=.4)
+            (self.stats / "rx_bytes").write_text("1")
+            (self.stats / "tx_bytes").unlink()
+            (self.proc / "stat").unlink()
+            (self.proc / "softirqs").write_text(" NET_TX: 1 2\n")
+            reset = sampler.sample()
+            self.assertNotIn("rx_mbps", reset["eth10_net"])
+            self.assertNotIn("tx_mbps", reset["eth10_net"])
+            self.assertIn("cpu_error", reset["host_load"])
+            self.assertNotIn("net_tx_delta", reset["host_load"])
+
+    def test_rtt_and_snapshot_cooldown(self):
+        sampler = cs.Eth10Sampler(MASTER, "192.0.2.1")
+        self.command.side_effect = lambda cmd, *args, **kw: ("time=10.01 ms" if cmd == "ping" else
+            "qdisc mq 0: root\n Sent 4 bytes 1 pkt (dropped 2, overlimits 4 requeues 5)\n backlog 5b 1p\n")
+        with (patch.object(time, "monotonic_ns", side_effect=[0, 29_999_999_999, 30_000_000_000]),
+              patch.object(cs, "_top_cpu", return_value=[dict(name="recorder")]) as top):
+            first, second, third = [sampler.sample()["eth10_net"] for _ in range(3)]
+        self.assertEqual(first["peer"], "192.0.2.1")
+        self.assertEqual(first["snapshot"], third["snapshot"])
+        self.assertNotIn("snapshot", second)
+        self.assertEqual(top.call_count, 2)
+        self.assertIn("overlimits 4", first["snapshot"]["qdisc"][1])
+        self.assertIn("backlog", first["snapshot"]["qdisc"][2])
+        ping = call("ping", "-n", "-I", "eth10", "-c", "1", "-W", "1", "192.0.2.1", timeout=.4)
+        self.assertEqual(self.command.call_args_list, [self.tc, ping] * 3)
+
+    def test_high_throughput_snapshot_without_probe(self):
+        sampler = cs.Eth10Sampler(SLAVE)
+        with (patch.object(time, "monotonic_ns", side_effect=[0, 10**9, 2 * 10**9]),
+              patch.object(cs, "_snapshot", return_value={}) as snapshot):
+            sampler.sample()
+            (self.stats / "rx_bytes").write_text("40000000")
+            self.assertNotIn("snapshot", sampler.sample()["eth10_net"])
+            (self.stats / "rx_bytes").write_text("80000000")
+            (self.stats / "tx_bytes").write_text("1")
+            self.assertIn("snapshot", sampler.sample()["eth10_net"])
+            snapshot.assert_called_once()
+        self.assertEqual(self.command.call_args_list, [self.tc] * 3)
+
+    def test_tvnet_frozen_zero_qdisc_rate_and_cooldown(self):
+        self.driver.unlink()
+        self.driver.symlink_to("/drivers/tvnet")
+        sampler = cs.Eth10Sampler(MASTER, "off")
+        # 子队列与根队列可能重复计数，不能把两层直接相加。
+        child = self.qdisc(555, 44).replace("mq 0: root", "fq 10: parent :1")
+        self.command.side_effect = [self.qdisc(size, 8, i, 2*i) + child for i, size in enumerate(
+            (100, 80_000_100, 680_000_100, 1_280_000_100, 18_680_000_100))]
+        with (patch.object(time, "monotonic_ns", side_effect=[i * 10**9 for i in (0, 2, 3, 4, 33)]),
+              patch.object(cs, "_top_cpu", return_value=[dict(name="recorder")]) as top):
+            first, limit, busy, cooled, again = [sampler.sample()["eth10_net"] for _ in range(5)]
+        self.assertNotIn("qdisc_tx_mbps", first)
+        self.assertNotIn("qdisc_dropped_delta", first)
+        self.assertNotIn("snapshot", first)
+        self.assertEqual(limit["qdisc_tx_mbps"], 40.)
+        self.assertNotIn("snapshot", limit)
+        self.assertEqual(busy["driver"], "tvnet")
+        self.assertEqual(busy["counter_source"], "qdisc")
+        self.assertTrue(busy["sysfs_counters_frozen_zero"])
+        self.assertEqual([busy[k] for k in cs.ETH10_COUNTERS], [0] * 4)
+        for key in ("tx_mbps", "rx_mbps", "rx_dropped_delta", "tx_dropped_delta"):
+            self.assertNotIn(key, busy)
+        self.assertEqual(busy["qdisc"], dict(id="qdisc mq 0:", sent_bytes=680_000_100, sent_packets=103,
+                                             dropped=8, overlimits=2, requeues=4, backlog_bytes=1536,
+                                             backlog_packets=2))
+        self.assertEqual(busy["qdisc_tx_mbps"], 600.)
+        self.assertEqual([busy[f"qdisc_{k}_delta"] for k in ("dropped", "overlimits", "requeues")], [0, 1, 2])
+        self.assertEqual(busy["snapshot"]["top_cpu"], [dict(name="recorder")])
+        self.assertIn("680000100 bytes", busy["snapshot"]["qdisc"][1])
+        self.assertNotIn("snapshot", cooled)
+        self.assertIn("snapshot", again)
+        self.assertEqual(top.call_count, 2)
+        self.assertEqual(self.command.call_args_list, [self.tc] * 5)
+
+    def test_pci_epf_tvnet_ethtool_and_drop_only_snapshot(self):
+        self.driver.unlink()
+        sampler = cs.Eth10Sampler(SLAVE)
+        self.command.side_effect = ["driver: pci_epf_tvnet\nversion: 1", self.qdisc(100, 5), self.qdisc(200, 7)]
+        with (patch.object(time, "monotonic_ns", side_effect=[0, 10**9]),
+              patch.object(cs, "_top_cpu", return_value=[dict(name="recorder")])):
+            sampler.sample()
+            net = sampler.sample()["eth10_net"]
+        self.assertEqual(net["driver"], "pci_epf_tvnet")
+        self.assertEqual(net["counter_source"], "qdisc")
+        self.assertEqual(net["qdisc_dropped_delta"], 2)
+        self.assertEqual(net["snapshot"]["top_cpu"], [dict(name="recorder")])
+        self.assertIn("dropped 7", net["snapshot"]["qdisc"][1])
+        self.assertEqual(self.command.call_args_list, [call("ethtool", "-i", "eth10", timeout=.15), self.tc, self.tc])
+
+    def test_missing_tc_preserves_probe_but_no_fake_tvnet_zero(self):
+        self.driver.unlink()
+        self.driver.symlink_to("/drivers/tvnet")
+        sampler = cs.Eth10Sampler(MASTER)
+        self.command.side_effect = [FileNotFoundError("没有 tc"), "time=1 ms",
+                                    subprocess.TimeoutExpired("tc", .25), "time=12 ms"]
+        with (patch.object(time, "monotonic_ns", side_effect=[0, 10**9]),
+              patch.object(cs, "_top_cpu", return_value=[])):
+            first = sampler.sample()["eth10_net"]
+            net = sampler.sample()["eth10_net"]
+        self.assertIn("没有 tc", first["qdisc_error"])
+        self.assertTrue(net["sysfs_counters_frozen_zero"])
+        self.assertEqual(net["counter_source"], "unavailable")
+        self.assertNotIn("qdisc_tx_mbps", net)
+        self.assertNotIn("rx_mbps", net)
+        self.assertNotIn("tx_dropped_delta", net)
+        self.assertEqual(net["rtt_ms"], 12)
+        self.assertEqual(net["snapshot"]["qdisc_error"], net["qdisc_error"])
+
+    def test_other_driver_needs_activity_and_qdisc_resets_baseline(self):
+        sampler = cs.Eth10Sampler(SLAVE)
+        self.command.side_effect = [
+            self.qdisc(0), self.qdisc(0), self.qdisc(250), "qdisc mq 0: root\nmalformed",
+            self.qdisc(500, 5), self.qdisc(12, 1), self.qdisc(999, 20).replace("mq 0:", "fq 1:")]
+        with patch.object(time, "monotonic_ns", side_effect=[i * 10**9 for i in range(7)]):
+            _, idle, active, missing, recovered, reset, changed = [sampler.sample()["eth10_net"] for _ in range(7)]
+        self.assertFalse(idle["sysfs_counters_frozen_zero"])
+        self.assertEqual(idle["counter_source"], "sysfs")
+        self.assertTrue(active["sysfs_counters_frozen_zero"])
+        self.assertEqual(active["counter_source"], "qdisc")
+        self.assertIn("qdisc_error", missing)
+        self.assertEqual(missing["counter_source"], "unavailable")
+        for net in (missing, recovered, reset, changed):
+            self.assertNotIn("qdisc_tx_mbps", net)
+            self.assertNotIn("qdisc_dropped_delta", net)
+            self.assertNotIn("snapshot", net)
+
+    def test_missing_root_stats_never_uses_child_or_ingress(self):
+        child = self.qdisc(700, 55).replace("mq 0: root", "fq 10: parent :1")
+        ingress = self.qdisc(800, 66).replace("mq 0: root", "ingress ffff: parent ffff:fff1")
+        with self.assertRaises(ValueError):
+            cs._parse_qdisc("qdisc mq 0: root\n  " + child + ingress)
+        with self.assertRaises(ValueError):
+            cs._parse_qdisc(ingress)
+        root = cs._parse_qdisc(ingress + self.qdisc(30, 1) + child)
+        self.assertEqual((root["sent_bytes"], root["dropped"]), (30, 1))
+
+    def test_drops_fifo_and_missing_tools(self):
+        sampler = cs.Eth10Sampler(MASTER)
+        self.command.side_effect = FileNotFoundError("找不到命令")
+        with (patch.object(time, "monotonic_ns", side_effect=[0, 10**9]),
+              patch.object(cs, "_top_cpu", return_value=[]) as top):
+            sampler.sample()
+            for key, value in (("rx_dropped", 2), ("tx_dropped", 7), ("rx_fifo_errors", 3), ("tx_fifo_errors", 6)):
+                (self.stats / key).write_text(str(value))
+            net = sampler.sample()["eth10_net"]
+        top.assert_called_once()
+        self.assertEqual(net["counter_source"], "sysfs")
+        self.assertEqual([net[k + "_delta"] for k in ("rx_dropped", "tx_dropped", "fifo_errors")], [2, 7, 9])
+        self.assertIn("找不到命令", net["snapshot"]["qdisc_error"])
+        self.assertIn("找不到命令", net["rtt_error"])
+        self.assertNotIn("rtt_ms", net)
+        self.command.side_effect = subprocess.TimeoutExpired("ping", .4, stderr=b"partial")
+        self.assertIn("rtt_error", json.dumps(sampler.sample(), allow_nan=False))
+        self.command.side_effect = PermissionError("拒绝探测")
+        self.assertIn("拒绝探测", sampler.sample()["eth10_net"]["rtt_error"])
+
+    def test_no_interface_and_vehicle_policy(self):
+        for sampler in (cs.Eth10Sampler(MASTER, "off"), cs.Eth10Sampler(SLAVE),
+                        cs.Eth10Sampler(AUTO, "192.0.2.1")):
+            self.assertTrue(sampler.sample()["eth10_net"]["available"])
+        self.assertEqual(self.command.call_args_list, [self.tc] * 3)
+        self.command.reset_mock()
+        self.replace("ETH10_STATS", self.proc / "missing")
+        item = cs.Eth10Sampler(MASTER).sample()
+        self.assertFalse(item["eth10_net"]["available"])
+        self.assertIn("cpu_ticks", item["host_load"])
+        self.command.assert_not_called()
+
+    def test_top_cpu_uses_deltas_and_omits_arguments(self):
+        def create_processes(step):
+            for pid in range(1, 8):
+                directory = self.proc / str(pid)
+                directory.mkdir(exist_ok=True)
+                # 第七个 PID 被复用，不能参与排名。
+                fields = [0] * 20
+                fields[11] = (8 - pid) * 100 + step * pid
+                fields[19] = 100 + (step if pid == 7 else 0)
+                (directory / "stat").write_text(f"{pid} (x ) y) " + " ".join(map(str, fields)))
+                (directory / "cmdline").write_bytes(b"/bin/example\0--private\0")
+
+        create_processes(0)
+        with (patch.object(time, "sleep", side_effect=lambda _: create_processes(1)),
+              patch.object(time, "monotonic", side_effect=[0, .1]),
+              patch.object(cs.os, "sysconf", return_value=100)):
+            result = cs._top_cpu()
+        self.assertEqual([p["pid"] for p in result], [6, 5, 4, 3, 2])
+        self.assertEqual(result[0], dict(pid=6, name="example", cpu_pct=60))
+        self.assertNotIn("private", str(result))
+
+    def test_slow_probe_never_blocks_clock_or_shutdown(self):
+        entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+        def slow(*args, **kwargs):
+            entered.set()
+            release.wait(2)
+            finished.set()
+            return "time=0.3 ms"
+
+        self.command.side_effect = slow
+        try:
+            with cs.Eth10Sampler(MASTER) as sampler:
+                self.assertTrue(entered.wait(1))
+                row = dict(seq=1)
+                sampler.attach(row)
+                self.assertEqual(row, dict(seq=1))
+            self.assertFalse(finished.is_set())
+        finally:
+            release.set()
+            self.assertTrue(finished.wait(1))
+
+    def test_sampling_error_is_local_to_network_fields(self):
+        sampler = cs.Eth10Sampler(MASTER)
+
+        def fail():
+            sampler.stop.set()
+            raise RuntimeError("读取失败")
+
+        with patch.object(sampler, "sample", side_effect=fail):
+            sampler._run()
+        sampler.samples.append(dict(eth10_net=dict(available=True)))
+        row = {"synced": True}
+        sampler.attach(row)
+        self.assertFalse(row["eth10_net"]["available"])
+        self.assertIn("读取失败", row["eth10_net"]["error"])
+        self.assertTrue(row["eth10_extra"][0]["eth10_net"]["available"])
+        self.assertTrue(row["synced"])
+        self.assertNotIn("error", row)
 
 
 if __name__ == "__main__":

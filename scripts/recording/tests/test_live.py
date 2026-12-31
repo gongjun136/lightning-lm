@@ -257,7 +257,12 @@ class TestLive(unittest.TestCase):
         path = self.root / "clock.jsonl"
         queried = threading.Event()
         preflight = threading.Event()
+        sampled = threading.Event()
         boundaries = {}
+
+        def network(sampler):
+            sampler.samples.append(dict(eth10_net=dict(available=True), host_load=dict(cpu_pct=15)))
+            sampled.set()
 
         def sample(previous, policy, monitor):
             seq = previous["seq"] + 1 if previous else 1
@@ -269,13 +274,16 @@ class TestLive(unittest.TestCase):
             return timesyncd(stamp, seq, step_events=[stamp] if "stop_requested" in boundaries else [])
 
         with (patch.object(pf, "SlaveSampler", side_effect=AssertionError),
+              patch.object(pf.Eth10Sampler, "_run", network),
               patch.object(pf, "clock_sample", side_effect=sample),
               patch.object(sys, "stderr", io.StringIO()),
               pf.ClockStream(self.plan["clock_policy"]).sampling() as clocks):
             self.assertTrue(preflight.wait(2))
+            self.assertFalse(sampled.is_set())
             boundaries["recording_started"] = time.monotonic_ns()
             clocks.start_recording(path, boundaries)
             self.assertTrue(queried.wait(2))
+            self.assertTrue(sampled.wait(2))
             boundaries["stop_requested"] = time.monotonic_ns()
             clocks.finish()
         rows = [json.loads(line) for line in path.read_text().splitlines()]
@@ -285,6 +293,7 @@ class TestLive(unittest.TestCase):
         self.assertEqual(rows[-1]["monotonic_ns"], boundaries["final_sample"])
         self.assertGreaterEqual(boundaries["final_sample"], boundaries["stop_requested"])
         self.assertNotIn("slave", rows[-1])
+        self.assertEqual([r["host_load"] for r in rows if "eth10_net" in r], [dict(cpu_pct=15)])
         self.assertIn("CLOCK_STEP", clocks.alerts)
 
 

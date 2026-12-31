@@ -2,14 +2,20 @@
 from collections import deque
 from ipaddress import IPv4Address
 import json
+from math import ceil
 from pathlib import Path
+from statistics import median
 
+from clock_sampling import HIGH_MBPS, HIGH_RTT_MS
 from wire import MS, NS
 
 GAP = "CLOCK_EVIDENCE_GAP"
 MAX_GAP = 2500 * MS
 MAX_SPAN = 200_000
 LABEL = {"master": "主机", "slave": "从机"}
+ETH10_MAX_GAP = 1500 * MS
+ETH10_MIN_SPAN = 1800 * MS
+ETH10_MIN_SAMPLES = 3
 
 
 def _number(value):
@@ -531,7 +537,218 @@ class ClockAudit:
         return result
 
 
-def check_clock(path, policy, boundaries):
+def _distribution(values):
+    if not values:
+        return None
+    ordered = sorted(values)
+    return dict(samples=len(ordered), mean=sum(ordered) / len(ordered), median=median(ordered),
+                p95=ordered[ceil(.95 * len(ordered)) - 1], max=ordered[-1])
+
+
+class _Eth10Endpoint:
+    """按单板单调时间合并相邻异常，不能把两端同一批业务流量相加。"""
+
+    def __init__(self, role, informational):
+        self.role, self.informational = role, informational
+        self.series = {k: [] for k in ("rx_mbps", "tx_mbps", "total_mbps", "qdisc_tx_mbps", "rtt_ms")}
+        self.metrics = dict(samples=0, available_samples=0, high_throughput_samples=0, rtt_errors=0,
+                            driver=None, counter_source_samples={}, sysfs_counters_frozen_zero=False,
+                            qdisc_dropped_total=None, qdisc_errors=0,
+                            rx_dropped=None, tx_dropped=None, fifo_errors=None, softirq_peak_pct=None)
+        self.events = []
+        self.reset()
+
+    def reset(self):
+        self.last = self.boot = self.event = self.high_since = None
+        self.high_count = 0
+
+    def add(self, row):
+        if not isinstance(row, dict):
+            self.reset()
+            return
+        # 时钟采样略快于网络采样。无附加样本的正常行不打断网络时序。
+        extra = row.get("eth10_extra")
+        for item in [row, *(extra if isinstance(extra, list) else [])]:
+            if isinstance(item, dict) and isinstance(item.get("eth10_net"), dict):
+                self._sample(item["eth10_net"], item.get("host_load"), row)
+
+    def _sample(self, net, load, row):
+        m = self.metrics
+        m["samples"] += 1
+        if net.get("available") is True:
+            m["available_samples"] += 1
+        # 从机在预检阶段已开始采样。首个差分的起点不在录包内，保留原始行但不归责给本次录包。
+        if self.role == "slave" and m["samples"] == 1 and "interval_s" in net:
+            m["excluded_preflight_interval"] = True
+            return
+        if isinstance(load, dict):
+            pct = load.get("softirq_pct")
+            if _number(pct) and 0 <= pct <= 100:
+                m["softirq_peak_pct"] = max(m["softirq_peak_pct"] or 0, pct)
+        if net.get("available") is not True:
+            if net.get("error"):
+                m["last_error"] = str(net["error"])[:256]
+            self.reset()
+            return
+        if net.get("rtt_error"):
+            m["rtt_errors"] += 1
+            m["last_rtt_error"] = str(net["rtt_error"])[:256]
+        if net.get("qdisc_error"):
+            m["qdisc_errors"] += 1
+            m["last_qdisc_error"] = str(net["qdisc_error"])[:256]
+        if isinstance(net.get("driver"), str):
+            m["driver"] = net["driver"][:80]
+        frozen = net.get("sysfs_counters_frozen_zero") is True
+        m["sysfs_counters_frozen_zero"] |= frozen
+        now = _stamp(net.get("monotonic_ns", row.get("monotonic_ns")))
+        boot = row.get("boot_id")
+        if (boot != self.boot or now is None or self.last is None
+                or not 0 < now - self.last <= ETH10_MAX_GAP):
+            self.reset()
+        self.last, self.boot = now, boot
+        keys = ("qdisc_tx_mbps", "rtt_ms") if frozen else ("rx_mbps", "tx_mbps", "qdisc_tx_mbps", "rtt_ms")
+        readings = {k: net[k] for k in keys if _number(net.get(k)) and net[k] >= 0}
+        if "rx_mbps" in readings and "tx_mbps" in readings:
+            readings["total_mbps"] = readings["rx_mbps"] + readings["tx_mbps"]
+        for key, value in readings.items():
+            self.series[key].append(value)
+        deltas = {}
+        for key in ("rx_dropped", "tx_dropped", "fifo_errors"):
+            value = _stamp(net.get(key + "_delta"))
+            if value is not None and (value or not frozen):
+                m[key] = (m[key] or 0) + value
+                deltas[key] = value
+        # sysfs 和 qdisc 可能观察到同一次丢弃，独立累计和判定，不能相加。
+        qdrops = _stamp(net.get("qdisc_dropped_delta"))
+        if qdrops is not None:
+            m["qdisc_dropped_total"] = (m["qdisc_dropped_total"] or 0) + qdrops
+        source = net.get("counter_source")
+        if source not in ("sysfs", "qdisc", "unavailable"):
+            # 兼容之前只有 sysfs 差分的录包，以及只记录 RTT 的行。
+            if qdrops is not None or "qdisc_tx_mbps" in readings:
+                source = "qdisc"
+            elif not frozen and (deltas or "rx_mbps" in readings or "tx_mbps" in readings
+                                 or _stamp(net.get("tx_bytes")) is not None):
+                source = "sysfs"
+            else:
+                source = "unavailable"
+        sources = m["counter_source_samples"]
+        sources[source] = sources.get(source, 0) + 1
+        drops = deltas.get("rx_dropped", 0) + deltas.get("tx_dropped", 0)
+        fifo = deltas.get("fifo_errors", 0)
+        sysfs_busy = readings.get("total_mbps", 0) > HIGH_MBPS
+        qdisc_busy = readings.get("qdisc_tx_mbps", 0) > HIGH_MBPS
+        busy = sysfs_busy or qdisc_busy
+        m["high_throughput_samples"] += int(busy)
+        rtt = readings.get("rtt_ms", 0)
+        reasons = []
+        if rtt > HIGH_RTT_MS:
+            reasons.append(f"RTT 超过 {HIGH_RTT_MS:g} ms")
+            if sysfs_busy:
+                reasons.append(f"高延迟时收发合计超过 {HIGH_MBPS:g} MB/s")
+            if qdisc_busy:
+                reasons.append(f"高延迟时 qdisc 本端发送超过 {HIGH_MBPS:g} MB/s")
+            if not self.high_count:
+                self.high_since = now
+            self.high_count += 1
+        else:
+            self.high_count = 0
+        if drops:
+            reasons.append("网卡新增丢包")
+        if qdrops:
+            reasons.append("qdisc 本端发送队列新增丢弃")
+        if fifo:
+            reasons.append("网卡新增 FIFO 错误")
+        snapshot = net.get("snapshot")
+        if isinstance(snapshot, dict):
+            try:
+                json.dumps(snapshot, allow_nan=False)
+                snapshot = dict(snapshot, monotonic_ns=now)
+            except (ValueError, RecursionError):
+                snapshot = None
+        if not reasons:
+            # 单独高吞吐不算拥塞，但仍保留快照，后续告警可能正处于 30 秒冷却期。
+            if busy and isinstance(snapshot, dict):
+                m.setdefault("throughput_snapshots", []).append(snapshot)
+            self.event = None
+            return
+        wall = _stamp(net.get("wall_ns", row.get("wall_ns")))
+        if self.event is None:
+            self.event = dict(role=self.role, time_base=self.role + "_monotonic", start_ns=now,
+                              start_wall_ns=wall, reasons=[], samples=0, dropped=None, qdisc_dropped=None,
+                              fifo_errors=0, status="INFO" if self.informational else "WARN", snapshots=[])
+            self.events.append(self.event)
+        event = self.event
+        event.update(end_ns=now, end_wall_ns=wall, samples=event["samples"] + 1,
+                     fifo_errors=event["fifo_errors"] + fifo)
+        if "rx_dropped" in deltas or "tx_dropped" in deltas:
+            event["dropped"] = (event["dropped"] or 0) + drops
+        if qdrops is not None:
+            event["qdisc_dropped"] = (event["qdisc_dropped"] or 0) + qdrops
+        if "rtt_ms" in readings:
+            event["max_rtt_ms"] = max(event.get("max_rtt_ms", 0), rtt)
+        # 1 Hz 连续三次，允许调度抖动，但不能把短时重复样本当作持续高延迟。
+        sustained = self.high_count >= ETH10_MIN_SAMPLES and now - self.high_since >= ETH10_MIN_SPAN
+        if sustained:
+            reasons.append(f"连续至少 {ETH10_MIN_SAMPLES} 次高延迟")
+        if not self.informational and (drops or qdrops or sustained):
+            event["status"] = "FAIL"
+        for reason in reasons:
+            if reason not in event["reasons"]:
+                event["reasons"].append(reason)
+        if isinstance(snapshot, dict):
+            event["snapshots"].append(snapshot)
+
+    def result(self):
+        m = self.metrics
+        if not m["samples"]:
+            status = "NOT_RECORDED"
+        elif not any(self.series.values()) and all(
+                m[k] is None for k in ("rx_dropped", "tx_dropped", "fifo_errors", "qdisc_dropped_total")):
+            status = "N/A"
+        elif self.informational:
+            status = "INFO"
+        elif any(e["status"] == "FAIL" for e in self.events):
+            status = "FAIL"
+        else:
+            status = "WARN" if self.events else "PASS"
+        sources = m["counter_source_samples"]
+        source = "mixed" if len(sources) > 1 else next(iter(sources), None)
+        return dict(m, status=status, counter_source=source,
+                    **{k: _distribution(v) for k, v in self.series.items()})
+
+
+class Eth10Audit:
+    """仅用于离线 QA，独立于录中就绪判断与授时认证。"""
+
+    def __init__(self, vehicle):
+        self.informational = vehicle != 0
+        self.endpoints = {role: _Eth10Endpoint(role, self.informational) for role in LABEL
+                          if role == "master" or vehicle != 1}
+
+    def add(self, row):
+        self.endpoints["master"].add(row)
+        if "slave" not in self.endpoints:
+            return
+        extra = row.get("slave_extra") if isinstance(row, dict) else None
+        slave = row.get("slave") if isinstance(row, dict) else None
+        for item in [slave, *(extra if isinstance(extra, list) else [])]:
+            if not isinstance(item, dict) or not item.get("pending"):
+                self.endpoints["slave"].add(item)
+
+    def result(self):
+        endpoints = {key: value.result() for key, value in self.endpoints.items()}
+        statuses = {item["status"] for item in endpoints.values()}
+        status = next(s for s in ("FAIL", "WARN", "PASS", "INFO", "N/A", "NOT_RECORDED") if s in statuses)
+        return dict(status=status, informational_only=self.informational, evidence_source="clock.jsonl",
+                    throughput_unit="MB/s", qdisc_scope="local_tx_only",
+                    thresholds=dict(rtt_ms=HIGH_RTT_MS, total_mbps=HIGH_MBPS, qdisc_tx_mbps=HIGH_MBPS,
+                                    consecutive=ETH10_MIN_SAMPLES,
+                                    min_duration_s=ETH10_MIN_SPAN / NS, max_gap_s=ETH10_MAX_GAP / NS),
+                    events=[e for endpoint in self.endpoints.values() for e in endpoint.events], **endpoints)
+
+
+def check_clock(path, policy, boundaries, *, eth10=None):
     audit = ClockAudit(policy, boundaries)
     try:
         path = Path(path)
@@ -543,8 +760,12 @@ def check_clock(path, policy, boundaries):
                     row = json.loads(raw)
                 except (ValueError, RecursionError):
                     audit.missing(f"clock.jsonl 第 {line} 行无法解析")
+                    if eth10 is not None:
+                        eth10.add(None)
                     continue
                 audit.add(row)
+                if eth10 is not None:
+                    eth10.add(row)
     except (OSError, ValueError) as exc:
         audit.missing(f"无法读取 clock.jsonl，{exc}")
     return audit.result()

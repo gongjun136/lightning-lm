@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from clock_rules import ClockAudit, GAP, check_clock, sample_issues
+from clock_rules import ClockAudit, Eth10Audit, GAP, check_clock, sample_issues
 from topics import clock_policy
 from wire import NS, MS
 
@@ -60,6 +60,157 @@ def analyze(rows, vehicle=0, seconds=None):
     for row in rows:
         audit.add(row)
     return audit.result()["master" if vehicle else "slave"]
+
+
+class Eth10RulesTests(unittest.TestCase):
+    @staticmethod
+    def audit(rows, vehicle=0):
+        audit = Eth10Audit(vehicle)
+        for row in rows:
+            audit.add(row)
+        return audit.result()
+
+    @staticmethod
+    def row(t, **net):
+        return dict(monotonic_ns=round(t * NS), boot_id="a",
+                    eth10_net=dict(available=True, monotonic_ns=round(t * NS), **net))
+
+    def test_stats_normal_and_high_throughput_only(self):
+        rows = [dict(self.row(i, rx_mbps=i, tx_mbps=30, rx_dropped_delta=0, tx_dropped_delta=0,
+                             fifo_errors_delta=0, rtt_ms=i / 2), host_load=dict(softirq_pct=i / 4))
+                for i in range(1, 21)]
+        rows[-1]["eth10_net"]["snapshot"] = dict(qdisc=["backlog 0b 0p"])
+        result = self.audit(rows)
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["events"], [])
+        m = result["master"]
+        self.assertEqual(m["high_throughput_samples"], 10)
+        self.assertEqual(m["throughput_snapshots"][0]["monotonic_ns"], 20 * NS)
+        self.assertEqual(m["total_mbps"], dict(samples=20, mean=40.5, median=40.5, p95=49, max=50))
+        self.assertEqual(m["rtt_ms"]["median"], 5.25)
+        self.assertEqual(m["rtt_ms"]["p95"], 9.5)
+        self.assertEqual(m["rtt_ms"]["max"], 10)
+        self.assertEqual(m["softirq_peak_pct"], 5)
+        self.assertEqual([m["rx_dropped"], m["tx_dropped"], m["fifo_errors"]], [0, 0, 0])
+        self.assertEqual(m["counter_source"], "sysfs")
+        self.assertIsNone(m["qdisc_tx_mbps"])
+        self.assertIsNone(m["qdisc_dropped_total"])
+
+    def test_qdisc_only_failure_and_independent_sysfs_counts(self):
+        row = self.row(0, qdisc_dropped_delta=2)
+        result = self.audit([row])
+        self.assertEqual(result["status"], "FAIL")
+        self.assertEqual(result["master"]["qdisc_dropped_total"], 2)
+        self.assertEqual(result["events"][0]["qdisc_dropped"], 2)
+        self.assertEqual(self.audit([row], 1)["status"], "INFO")
+        both = self.row(1, qdisc_dropped_delta=3, tx_dropped_delta=3, rx_dropped_delta=1)
+        result = self.audit([row, both])
+        self.assertEqual(result["master"]["qdisc_dropped_total"], 5)
+        self.assertEqual(result["master"]["tx_dropped"], 3)
+        event, = result["events"]
+        self.assertEqual((event["dropped"], event["qdisc_dropped"]), (4, 5))
+        self.assertIn("qdisc 本端发送队列新增丢弃", event["reasons"])
+
+    def test_qdisc_high_rate_is_diagnostic_only(self):
+        rows = [self.row(0, qdisc_tx_mbps=40), self.row(1, qdisc_tx_mbps=580, snapshot=dict(top_cpu=[]))]
+        result = self.audit(rows)
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["events"], [])
+        self.assertEqual(result["master"]["high_throughput_samples"], 1)
+        self.assertEqual(result["master"]["throughput_snapshots"][0]["monotonic_ns"], NS)
+        self.assertEqual(result["master"]["qdisc_tx_mbps"]["mean"], 310)
+        self.assertIsNone(result["master"]["total_mbps"])
+        rows.append(self.row(2, qdisc_tx_mbps=60, rtt_ms=10.01))
+        result = self.audit(rows)
+        self.assertEqual(result["status"], "WARN")
+        self.assertIn("高延迟时 qdisc 本端发送超过 40 MB/s", result["events"][0]["reasons"])
+
+    def test_frozen_zero_without_tc_is_not_network_evidence(self):
+        row = self.row(0, driver="tvnet", counter_source="unavailable", sysfs_counters_frozen_zero=True,
+                       rx_mbps=0, tx_mbps=0, rx_dropped_delta=0, tx_dropped_delta=0, fifo_errors_delta=0,
+                       qdisc_error="tc 超时", qdisc_tx_mbps=float("inf"), qdisc_dropped_delta=-1)
+        data = self.audit([row])["master"]
+        self.assertEqual(data["status"], "N/A")
+        self.assertEqual(data["qdisc_errors"], 1)
+        self.assertEqual(data["last_qdisc_error"], "tc 超时")
+        for key in ("rx_dropped", "tx_dropped", "total_mbps", "qdisc_tx_mbps", "qdisc_dropped_total"):
+            self.assertIsNone(data[key])
+        json.dumps(data, allow_nan=False)
+
+    def test_qdisc_slave_excludes_preflight_and_counts_extra(self):
+        first = self.row(47, qdisc_dropped_delta=90, interval_s=1.)
+        second = self.row(48, qdisc_dropped_delta=0, counter_source="qdisc")
+        third = self.row(49, qdisc_dropped_delta=2, counter_source="qdisc")
+        row = dict(slave=first, slave_extra=[dict(second, eth10_extra=[third])])
+        data = self.audit([row])
+        self.assertEqual(data["slave"]["qdisc_dropped_total"], 2)
+        self.assertEqual(data["slave"]["counter_source_samples"], {"qdisc": 2})
+        event, = data["events"]
+        self.assertEqual((event["role"], event["status"], event["start_ns"]), ("slave", "FAIL", 49 * NS))
+
+    def test_latency_intervals_and_recovery(self):
+        rows = [self.row(i, rx_mbps=30, tx_mbps=11, rtt_ms=delay)
+                for i, delay in enumerate((10, 10.1, 12, 15, 8, 20, 9))]
+        result = self.audit(rows)
+        self.assertEqual(result["status"], "FAIL")
+        sustained, isolated = result["events"]
+        self.assertEqual([sustained[k] for k in ("start_ns", "end_ns", "status", "max_rtt_ms")],
+                         [NS, 3 * NS, "FAIL", 15])
+        self.assertIn("高延迟时收发合计超过 40 MB/s", sustained["reasons"])
+        self.assertEqual(isolated["status"], "WARN")
+        self.assertEqual(isolated["start_ns"], 5 * NS)
+        self.assertEqual(self.audit(rows[1:3])["status"], "WARN")
+
+    def test_missing_probe_gaps_and_boot_break_runs(self):
+        for rows in ([self.row(i, rtt_ms=11) for i in (0, .01, .02)],
+                     [self.row(i, rtt_ms=11) for i in (1, 2, 4)],
+                     [self.row(0, rtt_ms=11), self.row(1, rtt_ms=11), dict(self.row(2, rtt_ms=11), boot_id="b")],
+                     [self.row(0, rtt_ms=11), self.row(1, rtt_error="超时"), self.row(2, rtt_ms=11)],
+                     [self.row(0, rtt_ms=11), self.row(1, rtt_ms=11), None, self.row(2, rtt_ms=11)]):
+            with self.subTest(rows=rows):
+                self.assertEqual(self.audit(rows)["status"], "WARN")
+
+    def test_slave_extra_and_independent_clocks(self):
+        rows = [dict(self.row(0, rx_dropped_delta=0), slave=self.row(47, rx_dropped_delta=2),
+                     slave_extra=[dict(self.row(48, tx_dropped_delta=3),
+                                       eth10_extra=[self.row(49, fifo_errors_delta=7)])])]
+        result = self.audit(rows)
+        self.assertEqual(result["status"], "FAIL")
+        self.assertEqual(result["master"]["status"], "PASS")
+        slave = result["slave"]
+        self.assertEqual([slave["rx_dropped"], slave["tx_dropped"], slave["fifo_errors"]], [2, 3, 7])
+        event, = result["events"]
+        self.assertEqual([event[k] for k in ("time_base", "start_ns", "end_ns", "dropped", "fifo_errors")],
+                         ["slave_monotonic", 47 * NS, 49 * NS, 5, 7])
+        self.assertEqual(self.audit([self.row(0, fifo_errors_delta=1)])["status"], "WARN")
+
+    def test_legacy_unavailable_and_malformed_metrics(self):
+        self.assertEqual(self.audit([pair(0)])["status"], "NOT_RECORDED")
+        self.assertEqual(self.audit([dict(eth10_net=dict(available=False))])["status"], "N/A")
+        legacy = self.audit([self.row(0, tx_bytes=0, rx_bytes=0), self.row(1, tx_mbps=1, rx_mbps=2)])
+        self.assertEqual(legacy["master"]["counter_source"], "sysfs")
+        self.assertEqual(legacy["master"]["total_mbps"]["mean"], 3)
+        row = self.row(0, rx_mbps=float("nan"), tx_mbps=True, rtt_ms=-2, rx_dropped_delta=-10,
+                       tx_dropped_delta="2", rtt_error="超时")
+        data = self.audit([row])["master"]
+        self.assertIsNone(data["total_mbps"])
+        self.assertIsNone(data["rx_dropped"])
+        self.assertIsNone(data["rtt_ms"])
+        self.assertEqual(data["rtt_errors"], 1)
+        self.assertEqual(data["status"], "N/A")
+        json.dumps(data, allow_nan=False)
+
+    def test_slave_first_interval_may_include_preflight_drops(self):
+        rows = [dict(slave=self.row(47 + i, interval_s=1., rx_dropped_delta=5 if not i else 0))
+                for i in range(2)]
+        result = self.audit(rows)
+        self.assertEqual(result["status"], "PASS")
+        self.assertTrue(result["slave"]["excluded_preflight_interval"])
+        self.assertEqual(result["slave"]["rx_dropped"], 0)
+        rows.append(dict(slave=self.row(49, interval_s=1., rx_dropped_delta=1)))
+        result = self.audit(rows)
+        self.assertEqual(result["status"], "FAIL")
+        self.assertEqual(result["slave"]["rx_dropped"], 1)
 
 
 class ClockRuleTests(unittest.TestCase):

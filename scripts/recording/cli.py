@@ -46,6 +46,8 @@ def parser():
     plan.add_argument("--output-dir", type=Path, help="另存 plan.json 和 qos.yaml 到新目录")
     check = command("check", "核对车辆、实收、授时、Fast DDS 和存储")
     record = command("record", "通过预检后启动一个 MCAP 录制器")
+    record.add_argument("--eth10-peer", metavar="IPv4|off",
+                        help="仅 0 号车主机探测 eth10，默认使用授时对端 192.168.44.101，off 关闭探测")
     for sub in (plan, check, record):
         sub.add_argument("--vehicle", required=True, type=int, choices=(0, 1), help="车号")
         sub.add_argument("--profile", required=True, choices=list(CONFIG["profiles"]), help="采集模板")
